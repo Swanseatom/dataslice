@@ -12,10 +12,10 @@ license = "MIT"
 repository = "https://github.com/Swanseatom/dataslice"
 
 [workspace.dependencies]
-arrow = "53"
-arrow-csv = "53"
-arrow-schema = "53"
-parquet = "53"
+arrow = "54"
+arrow-csv = "54"
+arrow-schema = "54"
+parquet = "54"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
