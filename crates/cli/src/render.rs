@@ -1,10 +1,7 @@
 use std::io::IsTerminal;
 
 use crate::fmt::fmt_num;
-use comfy_table::{
-    modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL_CONDENSED, Cell, Color, ContentArrangement,
-    Table,
-};
+use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, Color, ContentArrangement, Table};
 use dataslice_core::check::CheckReport;
 use dataslice_core::corr::CorrReport;
 use dataslice_core::diff::DiffReport;
@@ -87,8 +84,7 @@ pub fn print_profile(report: &ProfileReport) {
     // Overview table
     let mut overview = Table::new();
     overview
-        .load_preset(UTF8_FULL_CONDENSED)
-        .apply_modifier(UTF8_ROUND_CORNERS)
+        .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
         .set_content_arrangement(ContentArrangement::Dynamic)
         .set_header(vec!["Column", "Type", "Nulls", "Summary"]);
 
@@ -124,8 +120,7 @@ pub fn print_profile(report: &ProfileReport) {
         println!("{}", "Numeric Tail Stats".bold());
         let mut tails = Table::new();
         tails
-            .load_preset(UTF8_FULL_CONDENSED)
-            .apply_modifier(UTF8_ROUND_CORNERS)
+            .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
             .set_content_arrangement(ContentArrangement::Dynamic)
             .set_header(vec![
                 "Column", "p0.1", "p1", "p5", "p50", "p95", "p99", "p99.9", "ES95↓", "ES99↓",
@@ -194,8 +189,7 @@ pub fn print_profile(report: &ProfileReport) {
         );
         let mut table = Table::new();
         table
-            .load_preset(UTF8_FULL_CONDENSED)
-            .apply_modifier(UTF8_ROUND_CORNERS)
+            .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
             .set_content_arrangement(ContentArrangement::Dynamic)
             .set_header(vec![
                 "Group", "Rows", "Column", "Nulls", "Mean", "p50", "p99", "ES99↓",
@@ -267,8 +261,7 @@ pub fn print_diff(report: &DiffReport) {
         println!("{}", "Numeric Drift".bold());
         let mut table = Table::new();
         table
-            .load_preset(UTF8_FULL_CONDENSED)
-            .apply_modifier(UTF8_ROUND_CORNERS)
+            .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
             .set_content_arrangement(ContentArrangement::Dynamic)
             .set_header(vec![
                 "Column",
@@ -326,8 +319,7 @@ pub fn print_diff(report: &DiffReport) {
         println!("{}", "Category Drift".bold());
         let mut table = Table::new();
         table
-            .load_preset(UTF8_FULL_CONDENSED)
-            .apply_modifier(UTF8_ROUND_CORNERS)
+            .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
             .set_content_arrangement(ContentArrangement::Dynamic)
             .set_header(vec!["Column", "Distinct", "Added", "Removed", "Max Δ"]);
 
@@ -403,8 +395,7 @@ pub fn print_diff(report: &DiffReport) {
         if !r.column_changes.is_empty() {
             let mut table = Table::new();
             table
-                .load_preset(UTF8_FULL_CONDENSED)
-                .apply_modifier(UTF8_ROUND_CORNERS)
+                .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
                 .set_content_arrangement(ContentArrangement::Dynamic)
                 .set_header(vec!["Column", "Changed Rows", "Changed %"]);
             for cc in &r.column_changes {
@@ -441,8 +432,7 @@ pub fn print_join_check(report: &JoinCheckReport) {
     println!();
     let mut table = Table::new();
     table
-        .load_preset(UTF8_FULL_CONDENSED)
-        .apply_modifier(UTF8_ROUND_CORNERS)
+        .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
         .set_content_arrangement(ContentArrangement::Dynamic)
         .set_header(vec![
             "Side",
@@ -635,8 +625,7 @@ pub fn print_corr(report: &CorrReport, show_top_only: bool) {
             dataslice_core::corr::CorrMethod::Spearman => "Spearman ρ",
         };
         table
-            .load_preset(UTF8_FULL_CONDENSED)
-            .apply_modifier(UTF8_ROUND_CORNERS)
+            .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
             .set_content_arrangement(ContentArrangement::Dynamic)
             .set_header(vec!["Column A", "Column B", stat_header, "n"]);
         for pair in &report.top_pairs {
@@ -667,8 +656,7 @@ pub fn print_check(report: &CheckReport) {
     println!();
     let mut table = Table::new();
     table
-        .load_preset(UTF8_FULL_CONDENSED)
-        .apply_modifier(UTF8_ROUND_CORNERS)
+        .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
         .set_content_arrangement(ContentArrangement::Dynamic)
         .set_header(vec!["Status", "Column", "Rule", "Detail"]);
     for r in &report.results {
