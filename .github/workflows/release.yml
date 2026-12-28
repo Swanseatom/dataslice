@@ -134,7 +134,8 @@ jobs:
             echo "::error::Tag ${GITHUB_REF_NAME} moved: resolves to ${TAG_COMMIT}, expected built commit ${GITHUB_SHA}."
             exit 1
           fi
-          case "${GITHUB_REF_NAME}" in
+          CORE_VER="${GITHUB_REF_NAME%%+*}"
+          case "${CORE_VER}" in
             *-*) echo "is_prerelease=true" >> "${GITHUB_OUTPUT}" ;;
             *)   echo "is_prerelease=false" >> "${GITHUB_OUTPUT}" ;;
           esac
@@ -183,6 +184,7 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
+          target_commitish: ${{ github.sha }}
           prerelease: ${{ steps.check_tag.outputs.is_prerelease }}
           fail_on_unmatched_files: true
           files: |
