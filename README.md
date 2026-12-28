@@ -37,6 +37,29 @@ Measured with `hyperfine` (`--warmup 1 --runs 5`) on Apple Silicon against synth
 | `dataslice profile ... --date-col as_of_date` *(exact)* | **187.1 ms** | 105.5 MiB |
 | `dataslice profile ... --date-col as_of_date --streaming` | **244.2 ms** | **61.0 MiB** |
 
+## Install
+
+### Prebuilt binaries (recommended)
+
+Download the archive for your platform from the [GitHub Releases](https://github.com/Swanseatom/dataslice/releases) page (includes `SHA256SUMS.txt` checksums):
+
+- macOS Apple Silicon (`aarch64-apple-darwin`)
+- macOS Intel (`x86_64-apple-darwin`)
+- Linux x86_64 (`x86_64-unknown-linux-gnu`)
+- Windows x86_64 (`x86_64-pc-windows-msvc`)
+
+```bash
+# Example (macOS Apple Silicon):
+tar -xzf dataslice-v0.1.0-aarch64-apple-darwin.tar.gz
+sudo mv dataslice-v0.1.0-aarch64-apple-darwin/dataslice /usr/local/bin/
+```
+
+### From source (requires Rust)
+
+```bash
+cargo install --git https://github.com/Swanseatom/dataslice dataslice-cli
+```
+
 ## Quickstart
 
 ```bash
