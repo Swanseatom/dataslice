@@ -1,0 +1,41 @@
+name: Bug Report
+description: Report a bug, incorrect statistic, panic, or unexpected CLI/TUI behavior.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command / flags used
+      placeholder: "dataslice diff v1.parquet v2.parquet --key id"
+    validations:
+      required: true
+  - type: dropdown
+    id: format
+    attributes:
+      label: File format
+      options:
+        - Parquet
+        - CSV
+        - Both / N/A
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Steps, synthetic snippet, or output (no proprietary/confidential data!).
+      placeholder: |
+        1. dataslice gen --out /tmp/ds --rows 1000
+        2. ...
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: "OS (macOS/Linux/Windows), Rust version, dataslice version"

@@ -1,0 +1,9 @@
+/target
+/fixtures/sample/
+/PLAN.md
+*.parquet
+*.csv
+.DS_Store
+__pycache__/
+*.pyc
+.venv/

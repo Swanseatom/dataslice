@@ -1,0 +1,432 @@
+use crate::fmt::fmt_num;
+use dataslice_core::check::CheckReport;
+use dataslice_core::corr::{CorrMethod, CorrReport};
+use dataslice_core::diff::DiffReport;
+use dataslice_core::join::JoinCheckReport;
+use dataslice_core::profile::{ColumnKind, ProfileReport};
+
+/// Escape plain text placed inside a Markdown table cell.
+fn md_cell(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '|' => out.push_str("\\|"),
+            '\n' | '\r' => out.push(' '),
+            '`' => out.push_str("\\`"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Format text as a CommonMark inline code span safe inside a Markdown table cell.
+/// Does NOT HTML-entity-encode `<`/`>` (which are literal inside code spans).
+fn md_code(s: &str) -> String {
+    if s.is_empty() {
+        return "*(empty)*".to_string();
+    }
+    let mut cleaned = String::with_capacity(s.len());
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '|' => {
+                run = 0;
+                cleaned.push_str("\\|");
+            }
+            '\n' | '\r' => {
+                run = 0;
+                cleaned.push(' ');
+            }
+            '`' => {
+                run += 1;
+                max_run = max_run.max(run);
+                cleaned.push('`');
+            }
+            _ => {
+                run = 0;
+                cleaned.push(ch);
+            }
+        }
+    }
+    let delim = "`".repeat(max_run + 1);
+    if cleaned.starts_with('`') || cleaned.ends_with('`') {
+        format!("{delim} {cleaned} {delim}")
+    } else {
+        format!("{delim}{cleaned}{delim}")
+    }
+}
+
+pub fn profile_md(report: &ProfileReport) -> String {
+    let mut out = String::new();
+    let mode = if report.streaming {
+        "streaming t-digest"
+    } else {
+        "exact"
+    };
+    out.push_str(&format!(
+        "## dataslice profile: `{}`\n\n- **Format:** {} | **Rows:** {} | **Cols:** {} | **Mode:** {}\n\n",
+        report.path, report.format, report.rows, report.columns, mode
+    ));
+    out.push_str("| Column | Type | Nulls | Summary |\n| :--- | :--- | ---: | :--- |\n");
+    for col in &report.column_profiles {
+        let nulls = if col.null_count == 0 {
+            "0".to_string()
+        } else {
+            format!("{} ({:.1}%)", col.null_count, col.null_pct)
+        };
+        let summary = match col.kind {
+            ColumnKind::Numeric => col.numeric.as_ref().map_or("-".to_string(), |n| {
+                format!(
+                    "mean {}, p50 {}, p99 {}, min {}, max {}",
+                    fmt_num(n.mean),
+                    fmt_num(n.p50),
+                    fmt_num(n.p99),
+                    fmt_num(n.min),
+                    fmt_num(n.max),
+                )
+            }),
+            ColumnKind::Categorical | ColumnKind::Boolean => {
+                col.categorical.as_ref().map_or("-".to_string(), |c| {
+                    let top = c
+                        .top_values
+                        .iter()
+                        .take(3)
+                        .map(|t| format!("{} ({:.1}%)", md_code(&t.value), t.pct))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{} distinct — {}", c.distinct_count, top)
+                })
+            }
+            ColumnKind::Temporal => col.temporal.as_ref().map_or("-".to_string(), |t| {
+                format!(
+                    "{} → {} ({} days)",
+                    t.min_date.as_deref().unwrap_or("-"),
+                    t.max_date.as_deref().unwrap_or("-"),
+                    t.distinct_days
+                )
+            }),
+            ColumnKind::Other => "-".to_string(),
+        };
+        out.push_str(&format!(
+            "| {} | {} | {} | {} |\n",
+            md_code(&col.name),
+            md_code(&col.dtype),
+            nulls,
+            summary
+        ));
+    }
+
+    let numeric_cols: Vec<_> = report
+        .column_profiles
+        .iter()
+        .filter_map(|c| c.numeric.as_ref().map(|n| (&c.name, n)))
+        .collect();
+    if !numeric_cols.is_empty() {
+        out.push_str("\n### Numeric Tail Stats\n| Column | p0.1 | p1 | p5 | p50 | p95 | p99 | p99.9 | ES95↓ | ES99↓ | Skew | ExKurt |\n| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+        for (name, n) in numeric_cols {
+            out.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                md_code(name),
+                fmt_num(n.p0_1),
+                fmt_num(n.p1),
+                fmt_num(n.p5),
+                fmt_num(n.p50),
+                fmt_num(n.p95),
+                fmt_num(n.p99),
+                fmt_num(n.p99_9),
+                fmt_num(n.es_95_low),
+                fmt_num(n.es_99_low),
+                fmt_num(n.skewness),
+                fmt_num(n.excess_kurtosis),
+            ));
+        }
+    }
+
+    if let Some(dc) = &report.date_coverage {
+        out.push_str(&format!(
+            "\n### Date Coverage\n- {}  {} → {}  ({} distinct / {} span days, {} missing calendar, {} missing weekdays)\n",
+            md_code(&dc.column),
+            dc.summary.min_date.as_deref().unwrap_or("-"),
+            dc.summary.max_date.as_deref().unwrap_or("-"),
+            dc.summary.distinct_days,
+            dc.summary.span_days.unwrap_or(0),
+            dc.summary.missing_days.unwrap_or(0),
+            dc.summary.missing_weekdays.unwrap_or(0),
+        ));
+    }
+
+    let warns: Vec<_> = report
+        .column_profiles
+        .iter()
+        .filter(|c| !c.warnings.is_empty())
+        .collect();
+    if !warns.is_empty() {
+        out.push_str("\n### Warnings\n");
+        for col in warns {
+            for w in &col.warnings {
+                out.push_str(&format!("- **{}:** {}\n", md_code(&col.name), md_cell(w)));
+            }
+        }
+    }
+
+    if let Some(grouped) = &report.grouped {
+        out.push_str(&format!(
+            "\n### Grouped Breakdown (by {}{})\n| Group | Rows | Column | Nulls | Mean | p50 | p99 | ES99↓ |\n| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: |\n",
+            md_code(&grouped.column),
+            if grouped.capped { ", capped" } else { "" }
+        ));
+        for g in grouped.groups.iter().take(25) {
+            for (ci, cs) in g.columns.iter().enumerate() {
+                let grp = if ci == 0 {
+                    md_code(&g.group)
+                } else {
+                    String::new()
+                };
+                let rows = if ci == 0 {
+                    g.rows.to_string()
+                } else {
+                    String::new()
+                };
+                let nulls = if cs.null_count == 0 {
+                    "0".to_string()
+                } else {
+                    format!("{} ({:.1}%)", cs.null_count, cs.null_pct)
+                };
+                out.push_str(&format!(
+                    "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                    grp,
+                    rows,
+                    md_code(&cs.column),
+                    nulls,
+                    fmt_num(cs.mean),
+                    fmt_num(cs.p50),
+                    fmt_num(cs.p99),
+                    fmt_num(cs.es_99_low),
+                ));
+            }
+        }
+    }
+    out
+}
+
+pub fn diff_md(report: &DiffReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "## dataslice diff: `{}` → `{}`\n\n- **Rows:** {} → {} ({:+} | {:+.1}%)\n\n",
+        report.left_path,
+        report.right_path,
+        report.left_rows,
+        report.right_rows,
+        report.row_delta,
+        report.row_delta_pct,
+    ));
+
+    out.push_str("### Schema Diff\n");
+    if !report.schema_diff.has_changes {
+        out.push_str("- No schema changes.\n");
+    } else {
+        for c in &report.schema_diff.added_columns {
+            out.push_str(&format!("- **+ added** `{}` (`{}`)\n", c.name, c.dtype));
+        }
+        for c in &report.schema_diff.removed_columns {
+            out.push_str(&format!("- **- removed** `{}` (`{}`)\n", c.name, c.dtype));
+        }
+        for tc in &report.schema_diff.type_changes {
+            out.push_str(&format!(
+                "- **~ retyped** `{}` (`{}` → `{}`)\n",
+                tc.name, tc.left_dtype, tc.right_dtype
+            ));
+        }
+    }
+
+    if !report.numeric_drifts.is_empty() {
+        out.push_str("\n### Numeric Drift\n| Column | Null Δ | p50 (L → R) | PSI | KS | Flags |\n| :--- | ---: | :--- | ---: | ---: | :--- |\n");
+        for d in &report.numeric_drifts {
+            let flags = if d.flags.is_empty() {
+                "-".to_string()
+            } else {
+                d.flags.join(", ")
+            };
+            out.push_str(&format!(
+                "| {} | {:+.1}pp | {} → {} | {} | {} | {} |\n",
+                md_code(&d.column),
+                d.null_pct_delta,
+                fmt_num(d.left_p50),
+                fmt_num(d.right_p50),
+                fmt_num(d.psi),
+                fmt_num(d.ks),
+                md_cell(&flags),
+            ));
+        }
+    }
+
+    if !report.category_drifts.is_empty() {
+        out.push_str("\n### Category Drift\n| Column | Distinct | Added | Removed | Max Δ |\n| :--- | :--- | :--- | :--- | ---: |\n");
+        for c in &report.category_drifts {
+            let added = if c.added_labels.is_empty() {
+                "-".to_string()
+            } else {
+                c.added_labels
+                    .iter()
+                    .map(|s| md_cell(s))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let removed = if c.removed_labels.is_empty() {
+                "-".to_string()
+            } else {
+                c.removed_labels
+                    .iter()
+                    .map(|s| md_cell(s))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            out.push_str(&format!(
+                "| {} | {} → {} | {} | {} | {:.1}pp |\n",
+                md_code(&c.column),
+                c.left_distinct,
+                c.right_distinct,
+                added,
+                removed,
+                c.max_share_delta_pct
+            ));
+        }
+    }
+
+    if let Some(dc) = &report.date_coverage_diff {
+        out.push_str(&format!(
+            "\n### Date Coverage Diff\n- {}  [{} → {}] ⇒ [{} → {}] (+{} / -{} distinct days)\n",
+            md_code(&dc.column),
+            dc.left_min.as_deref().unwrap_or("-"),
+            dc.left_max.as_deref().unwrap_or("-"),
+            dc.right_min.as_deref().unwrap_or("-"),
+            dc.right_max.as_deref().unwrap_or("-"),
+            dc.added_days,
+            dc.removed_days,
+        ));
+    }
+
+    if let Some(r) = &report.restatements {
+        out.push_str(&format!(
+            "\n### Historical Restatements ({})\n- **Overlap:** {} | **Changed:** {} ({:.1}%)\n",
+            md_code(&r.key_column),
+            r.overlapping_keys,
+            r.changed_keys,
+            r.changed_pct
+        ));
+        if r.duplicate_left_keys > 0 || r.duplicate_right_keys > 0 {
+            out.push_str(&format!(
+                "- **Warning:** duplicate keys ignored (left: {}, right: {}) — results may be order-dependent\n",
+                r.duplicate_left_keys, r.duplicate_right_keys
+            ));
+        }
+        if !r.column_changes.is_empty() {
+            out.push_str("\n| Column | Changed Rows | Changed % |\n| :--- | ---: | ---: |\n");
+            for cc in &r.column_changes {
+                out.push_str(&format!(
+                    "| {} | {} | {:.1}% |\n",
+                    md_code(&cc.column),
+                    cc.changed_rows,
+                    cc.changed_pct
+                ));
+            }
+        }
+    }
+    out
+}
+
+pub fn join_md(report: &JoinCheckReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "## dataslice join-check: `{}` ⋈ `{}` (on `{}`)\n\n",
+        report.left_path, report.right_path, report.on
+    ));
+    out.push_str(&format!(
+        "- **Key dtype:** `{}` vs `{}` ({})\n- **Match rate:** {:.1}% ({}/{})\n- **Orphan distinct keys:** {}{}\n- **Est. left-join rows:** {} (fan-out: {:+} | {:+.1}%)\n",
+        report.left.dtype,
+        report.right.dtype,
+        if report.dtype_mismatch { "mismatch" } else { "matched" },
+        report.matched_left_row_pct,
+        report.matched_left_rows,
+        report.left.non_null_keys,
+        report.unmatched_left_distinct_keys,
+        if report.sample_orphan_keys.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (sample: {})",
+                report
+                    .sample_orphan_keys
+                    .iter()
+                    .map(|k| md_code(k))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        },
+        report.estimated_left_join_rows,
+        report.fanout_rows,
+        report.fanout_pct,
+    ));
+    if let Some(ov) = &report.date_overlap {
+        out.push_str(&format!(
+            "\n### Date Window Overlap\n- {}  left [{} → {}]  right [{} → {}]  ({} overlapping days)\n",
+            md_code(&ov.column),
+            ov.left_min.as_deref().unwrap_or("-"),
+            ov.left_max.as_deref().unwrap_or("-"),
+            ov.right_min.as_deref().unwrap_or("-"),
+            ov.right_max.as_deref().unwrap_or("-"),
+            ov.overlap_days,
+        ));
+    }
+    if !report.warnings.is_empty() {
+        out.push_str("\n### Warnings\n");
+        for w in &report.warnings {
+            out.push_str(&format!("- {w}\n"));
+        }
+    }
+    out
+}
+
+pub fn corr_md(report: &CorrReport) -> String {
+    let mut out = String::new();
+    let label = match report.method {
+        CorrMethod::Pearson => "Pearson r",
+        CorrMethod::Spearman => "Spearman ρ",
+    };
+    out.push_str(&format!(
+        "## dataslice corr: `{}` ({})\n\n| Column A | Column B | {label} | n |\n| :--- | :--- | ---: | ---: |\n",
+        report.path,
+        report.method.as_str()
+    ));
+    for p in &report.top_pairs {
+        out.push_str(&format!(
+            "| {} | {} | {:+.4} | {} |\n",
+            md_code(&p.col_a),
+            md_code(&p.col_b),
+            p.r,
+            p.n
+        ));
+    }
+    out
+}
+
+pub fn check_md(report: &CheckReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "## dataslice check: `{}`\n\n- **Rows:** {} | **Passed:** {} | **Failed:** {}\n\n| Status | Column | Rule | Detail |\n| :--- | :--- | :--- | :--- |\n",
+        report.path, report.rows, report.passed_count, report.failed_count
+    ));
+    for r in &report.results {
+        let status = if r.passed { "PASS" } else { "FAIL" };
+        out.push_str(&format!(
+            "| {status} | {} | {} | {} |\n",
+            md_code(&r.column),
+            md_code(&r.check),
+            md_cell(&r.detail)
+        ));
+    }
+    out
+}
