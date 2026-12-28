@@ -58,7 +58,7 @@ sudo mv dataslice-v0.1.0-aarch64-apple-darwin/dataslice /usr/local/bin/
 ### From source (requires Rust)
 
 ```bash
-cargo install --git https://github.com/Swanseatom/dataslice dataslice-cli
+cargo install --git https://github.com/Swanseatom/dataslice --locked dataslice-cli
 ```
 
 ## Quickstart
