@@ -45,12 +45,13 @@ Download the archive for your platform from the [GitHub Releases](https://github
 
 - macOS Apple Silicon (`aarch64-apple-darwin`)
 - macOS Intel (`x86_64-apple-darwin`)
-- Linux x86_64 (`x86_64-unknown-linux-gnu`)
-- Windows x86_64 (`x86_64-pc-windows-msvc`)
+- Linux x86_64 (`x86_64-unknown-linux-gnu`, requires glibc ≥ 2.35 / Ubuntu 22.04+)
+- Windows x86_64 (`x86_64-pc-windows-msvc`, requires the [Visual C++ x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe))
 
 ```bash
 # Example (macOS Apple Silicon):
 tar -xzf dataslice-v0.1.0-aarch64-apple-darwin.tar.gz
+sudo mkdir -p /usr/local/bin
 sudo mv dataslice-v0.1.0-aarch64-apple-darwin/dataslice /usr/local/bin/
 ```
 
