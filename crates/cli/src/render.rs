@@ -641,18 +641,18 @@ pub fn print_corr(report: &CorrReport, show_top_only: bool) {
     }
 }
 
-pub fn print_provenance(prov: &Provenance) {
+pub fn print_provenance(prov: &Provenance) -> std::io::Result<()> {
     use std::io::Write;
     let mut out = std::io::stdout();
-    let _ = writeln!(out);
-    let _ = writeln!(out, "{}", "Provenance".bold().cyan());
-    let _ = writeln!(
+    writeln!(out)?;
+    writeln!(out, "{}", "Provenance".bold().cyan())?;
+    writeln!(
         out,
         "  run_id: {}  |  time: {}  |  tool: {} v{}  |  cmd: {}",
         prov.run_id, prov.timestamp_utc, prov.tool_name, prov.tool_version, prov.command
-    );
+    )?;
     for input in &prov.inputs {
-        let _ = writeln!(
+        writeln!(
             out,
             "  {}  {}  ({} | {} bytes)  sha256:{}",
             input.role.bold(),
@@ -660,8 +660,9 @@ pub fn print_provenance(prov: &Provenance) {
             input.format,
             input.size_bytes,
             input.sha256
-        );
+        )?;
     }
+    Ok(())
 }
 
 pub fn print_check(report: &CheckReport) {

@@ -334,6 +334,14 @@ pub fn write_manifest_checked(
     provenance: &Provenance,
     input_paths: &[&Path],
 ) -> Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
+
     for &inp in input_paths {
         if same_file(path, inp) {
             return Err(Error::InvalidRule(format!(
@@ -343,14 +351,6 @@ pub fn write_manifest_checked(
             )));
         }
     }
-
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => {
-            fs::create_dir_all(p)?;
-            p
-        }
-        _ => Path::new("."),
-    };
 
     let mut json = serde_json::to_string_pretty(provenance)?;
     json.push('\n');
@@ -458,8 +458,10 @@ mod tests {
         let p2 = build_provenance("profile", &[("input", &input)]).unwrap();
         assert_ne!(p1.run_id, p2.run_id);
 
-        // Refuse overwriting input file directly or via hard link
+        // Refuse overwriting input file directly, via nonexistent parent traversal, or via hard link
         assert!(write_manifest(&input, &p1).is_err());
+        let traversal = dir.join("nonexistent_sub/../input.csv");
+        assert!(write_manifest_checked(&traversal, &p1, &[input.as_path()]).is_err());
         #[cfg(unix)]
         {
             let hardlink = dir.join("input_hardlink.json");
@@ -472,6 +474,31 @@ mod tests {
         assert!(raw.ends_with('\n'));
         let loaded: Provenance = serde_json::from_str(&raw).unwrap();
         assert_eq!(loaded, p1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_rejects_resized_and_replaced_inputs() {
+        let dir = temp_path("toctou_dir");
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("data.csv");
+        fs::write(&input, "12345").unwrap();
+
+        // Resized input must fail finalization
+        let snap1 = snapshot_inputs(&[("input", &input)]).unwrap();
+        fs::write(&input, "123456789").unwrap();
+        assert!(finalize_provenance("profile", &snap1).is_err());
+
+        // Atomic same-size replacement (new inode on Unix) must fail finalization
+        #[cfg(unix)]
+        {
+            let snap2 = snapshot_inputs(&[("input", &input)]).unwrap();
+            let replacement = dir.join("replacement.csv");
+            fs::write(&replacement, "abcdefghi").unwrap();
+            fs::rename(&replacement, &input).unwrap();
+            assert!(finalize_provenance("profile", &snap2).is_err());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -151,7 +151,11 @@ fn emit_report<T: Serialize>(
         OutputFormat::Table => {
             render_table(report);
             if let Some(p) = prov {
-                render::print_provenance(p);
+                match render::print_provenance(p) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
     }
