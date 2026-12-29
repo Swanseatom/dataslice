@@ -1,6 +1,6 @@
 //! Cryptographic provenance metadata and streaming SHA-256 hashing for reproducible DQ reports.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -284,19 +284,11 @@ pub fn finalize_provenance(command: &str, snapshot: &RunSnapshot) -> Result<Prov
     })
 }
 
+#[cfg(not(unix))]
 fn same_file(a: &Path, b: &Path) -> bool {
     if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
         if ca == cb {
             return true;
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
-            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
-                return true;
-            }
         }
     }
     false
@@ -329,6 +321,8 @@ pub fn write_manifest(path: &Path, provenance: &Provenance) -> Result<()> {
 /// Write a `Provenance` manifest atomically via an exclusively created sibling temp file
 /// (`create_new(true)` + `rename`), checking against the original un-lossy `Path` slices.
 /// Never truncates an existing inode (symlink or hard-link target).
+/// On Unix, pins the destination directory handle (`O_DIRECTORY`) so symlink redirection
+/// of a parent directory cannot cause `renameat` to overwrite an input file.
 pub fn write_manifest_checked(
     path: &Path,
     provenance: &Provenance,
@@ -342,16 +336,6 @@ pub fn write_manifest_checked(
         _ => Path::new("."),
     };
 
-    for &inp in input_paths {
-        if same_file(path, inp) {
-            return Err(Error::InvalidRule(format!(
-                "manifest output path '{}' must not overwrite input file '{}'",
-                path.display(),
-                inp.display()
-            )));
-        }
-    }
-
     let mut json = serde_json::to_string_pretty(provenance)?;
     json.push('\n');
 
@@ -363,22 +347,166 @@ pub fn write_manifest_checked(
             .and_then(|n| n.to_str())
             .unwrap_or("manifest")
     );
-    let tmp_path = parent.join(tmp_name);
 
-    let mut tmp = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)?;
-    if let Err(e) = tmp.write_all(json.as_bytes()).and_then(|()| tmp.sync_all()) {
+    #[cfg(unix)]
+    {
+        unix_write_manifest_at(parent, path, &tmp_name, json.as_bytes(), input_paths)
+    }
+
+    #[cfg(not(unix))]
+    {
+        for &inp in input_paths {
+            if same_file(path, inp) {
+                return Err(Error::InvalidRule(format!(
+                    "manifest output path '{}' must not overwrite input file '{}'",
+                    path.display(),
+                    inp.display()
+                )));
+            }
+        }
+
+        let tmp_path = parent.join(tmp_name);
+        let mut tmp = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        if let Err(e) = tmp.write_all(json.as_bytes()).and_then(|()| tmp.sync_all()) {
+            drop(tmp);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(Error::Io(e));
+        }
         drop(tmp);
-        let _ = fs::remove_file(&tmp_path);
+
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(Error::Io(e));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn unix_write_manifest_at(
+    parent: &Path,
+    dest_path: &Path,
+    tmp_name: &str,
+    bytes: &[u8],
+    input_paths: &[&Path],
+) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::FromRawFd;
+
+    struct DirFd(libc::c_int);
+    impl Drop for DirFd {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+
+    let file_name = dest_path.file_name().ok_or_else(|| {
+        Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("manifest path '{}' has no file name", dest_path.display()),
+        ))
+    })?;
+
+    let c_parent = CString::new(parent.as_os_str().as_bytes()).map_err(|_| {
+        Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid parent path",
+        ))
+    })?;
+    let c_dest = CString::new(file_name.as_bytes()).map_err(|_| {
+        Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid file name",
+        ))
+    })?;
+    let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| {
+        Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid temp name",
+        ))
+    })?;
+
+    let raw_dir = unsafe {
+        libc::open(
+            c_parent.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if raw_dir < 0 {
+        return Err(Error::Io(io::Error::last_os_error()));
+    }
+    let dir_fd = DirFd(raw_dir);
+
+    let mut dest_stat: libc::stat = unsafe { std::mem::zeroed() };
+    let dest_exists = unsafe { libc::fstatat(dir_fd.0, c_dest.as_ptr(), &mut dest_stat, 0) } == 0;
+
+    let mut dest_lstat: libc::stat = unsafe { std::mem::zeroed() };
+    let dest_lexists = unsafe {
+        libc::fstatat(
+            dir_fd.0,
+            c_dest.as_ptr(),
+            &mut dest_lstat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0;
+
+    for &inp in input_paths {
+        if let Ok(meta) = fs::metadata(inp) {
+            let inp_dev = meta.dev();
+            let inp_ino = meta.ino();
+            #[allow(clippy::unnecessary_cast)]
+            let matches_followed = dest_exists
+                && dest_stat.st_dev as u64 == inp_dev
+                && dest_stat.st_ino as u64 == inp_ino;
+            #[allow(clippy::unnecessary_cast)]
+            let matches_link = dest_lexists
+                && dest_lstat.st_dev as u64 == inp_dev
+                && dest_lstat.st_ino as u64 == inp_ino;
+            if matches_followed || matches_link {
+                return Err(Error::InvalidRule(format!(
+                    "manifest output path '{}' must not overwrite input file '{}'",
+                    dest_path.display(),
+                    inp.display()
+                )));
+            }
+        }
+    }
+
+    let raw_tmp = unsafe {
+        libc::openat(
+            dir_fd.0,
+            c_tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+            0o666 as libc::c_uint,
+        )
+    };
+    if raw_tmp < 0 {
+        return Err(Error::Io(io::Error::last_os_error()));
+    }
+    let mut tmp = unsafe { File::from_raw_fd(raw_tmp) };
+
+    if let Err(e) = tmp.write_all(bytes).and_then(|()| tmp.sync_all()) {
+        drop(tmp);
+        unsafe {
+            libc::unlinkat(dir_fd.0, c_tmp.as_ptr(), 0);
+        }
         return Err(Error::Io(e));
     }
     drop(tmp);
 
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(Error::Io(e));
+    if unsafe { libc::renameat(dir_fd.0, c_tmp.as_ptr(), dir_fd.0, c_dest.as_ptr()) } < 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::unlinkat(dir_fd.0, c_tmp.as_ptr(), 0);
+        }
+        return Err(Error::Io(err));
     }
     Ok(())
 }

@@ -819,6 +819,7 @@ dependencies = [
  "arrow",
  "arrow-csv",
  "arrow-schema",
+ "libc",
  "parquet",
  "rayon",
  "serde",

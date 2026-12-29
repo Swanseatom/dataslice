@@ -126,7 +126,7 @@ fn emit_report<T: Serialize>(
     prov: Option<&Provenance>,
     render_md: impl FnOnce(&T) -> String,
     render_html: impl FnOnce(&T) -> String,
-    render_table: impl FnOnce(&T),
+    render_table: impl FnOnce(&T) -> io::Result<()>,
 ) -> Result<()> {
     match fmt {
         OutputFormat::Json => {
@@ -149,13 +149,17 @@ fn emit_report<T: Serialize>(
             write_stdout_ignore_broken_pipe(s.as_bytes())?;
         }
         OutputFormat::Table => {
-            render_table(report);
-            if let Some(p) = prov {
-                match render::print_provenance(p) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
-                    Err(e) => return Err(e.into()),
+            let res = render_table(report).and_then(|()| {
+                if let Some(p) = prov {
+                    render::print_provenance(p)
+                } else {
+                    Ok(())
                 }
+            });
+            match res {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+                Err(e) => return Err(e.into()),
             }
         }
     }
