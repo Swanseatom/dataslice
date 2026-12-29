@@ -72,15 +72,15 @@ impl Severity {
 #[serde(deny_unknown_fields)]
 pub struct ColumnRule {
     pub column: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_null_pct: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_values: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unique: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_whitespace: Option<bool>,
@@ -119,12 +119,28 @@ pub struct RuleSet {
     pub rules: Vec<ColumnRule>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum DimensionStatus {
+    Pass,
+    Fail,
+}
+
+impl DimensionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DimensionStatus::Pass => "PASS",
+            DimensionStatus::Fail => "FAIL",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DimensionSummary {
     pub dimension: DqDimension,
     pub passed: usize,
     pub failed: usize,
-    pub status: String,
+    pub status: DimensionStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1039,9 +1055,9 @@ pub fn check_file_with_options(
             passed,
             failed,
             status: if failed == 0 {
-                "PASS".to_string()
+                DimensionStatus::Pass
             } else {
-                "FAIL".to_string()
+                DimensionStatus::Fail
             },
         })
         .collect();
@@ -1061,6 +1077,191 @@ pub fn check_file_with_options(
         dimensions,
         results,
     })
+}
+
+/// Infer a draft, annotated `RuleSet` from a baseline dataset in a single bounded-memory
+/// streaming pass: completeness (`max_null_pct`), accuracy (`min`/`max` only when no
+/// `NaN`/`±Inf` values are present), and validity (`allowed_values` for `<= 20` distinct
+/// values, plus `no_whitespace` only when the baseline itself has no padded values).
+/// Thresholds are conservative starting points and should be reviewed before enforcing in CI.
+pub fn infer_rules(path: &Path) -> Result<RuleSet> {
+    use crate::io::open_batches;
+    const INFER_MAX_CATEGORIES: usize = 20;
+
+    struct InferColState {
+        name: String,
+        dtype: DataType,
+        nulls: usize,
+        has_non_finite: bool,
+        min: Option<f64>,
+        max: Option<f64>,
+        distinct: HashSet<String>,
+        distinct_capped: bool,
+        has_whitespace: bool,
+        format_error: bool,
+    }
+
+    let stream = open_batches(path)?;
+    let schema = stream.schema.clone();
+    let mut states: Vec<InferColState> = schema
+        .fields()
+        .iter()
+        .map(|f| InferColState {
+            name: f.name().clone(),
+            dtype: f.data_type().clone(),
+            nulls: 0,
+            has_non_finite: false,
+            min: None,
+            max: None,
+            distinct: HashSet::new(),
+            distinct_capped: false,
+            has_whitespace: false,
+            format_error: false,
+        })
+        .collect();
+
+    let fmt_opts = FormatOptions::default();
+    let mut total_rows = 0usize;
+    for batch_res in stream {
+        let batch = batch_res?;
+        let n = batch.num_rows();
+        total_rows += n;
+        for (ci, st) in states.iter_mut().enumerate() {
+            let col = batch.column(ci);
+            st.nulls += col.null_count();
+            if is_numeric(&st.dtype) {
+                for row in 0..n {
+                    match extract_num_sample(col.as_ref(), row) {
+                        None => {}
+                        Some(NumSample::Finite(v)) => {
+                            st.min = Some(st.min.map_or(v, |m| m.min(v)));
+                            st.max = Some(st.max.map_or(v, |m| m.max(v)));
+                        }
+                        Some(NumSample::NaN | NumSample::PosInf | NumSample::NegInf) => {
+                            st.has_non_finite = true;
+                        }
+                    }
+                }
+            } else if matches!(
+                st.dtype,
+                DataType::Utf8
+                    | DataType::LargeUtf8
+                    | DataType::Utf8View
+                    | DataType::Boolean
+                    | DataType::Dictionary(_, _)
+            ) && !st.format_error
+            {
+                match ArrayFormatter::try_new(col.as_ref(), &fmt_opts) {
+                    Ok(formatter) => {
+                        for row in 0..n {
+                            if col.is_null(row) {
+                                continue;
+                            }
+                            let s = formatter.value(row).to_string();
+                            if st.dtype != DataType::Boolean && s.trim() != s {
+                                st.has_whitespace = true;
+                            }
+                            if !st.distinct_capped && !st.distinct.contains(&s) {
+                                if st.distinct.len() < INFER_MAX_CATEGORIES {
+                                    st.distinct.insert(s);
+                                } else {
+                                    st.distinct_capped = true;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        st.format_error = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rules = Vec::new();
+    for st in states {
+        let null_pct = if total_rows > 0 {
+            (st.nulls as f64 / total_rows as f64) * 100.0
+        } else {
+            0.0
+        };
+        let max_null_pct = if st.nulls == 0 {
+            0.0
+        } else {
+            (null_pct + 1.0).ceil().min(100.0)
+        };
+        let null_sev = if st.nulls == 0 {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+        rules.push(ColumnRule {
+            column: st.name.clone(),
+            max_null_pct: Some(max_null_pct),
+            dimension: Some(DqDimension::Completeness),
+            severity: Some(null_sev),
+            rationale: Some(
+                "Draft null-rate threshold inferred from baseline; review and calibrate."
+                    .to_string(),
+            ),
+            ..Default::default()
+        });
+
+        if is_numeric(&st.dtype) {
+            if !st.has_non_finite && (st.min.is_some() || st.max.is_some()) {
+                rules.push(ColumnRule {
+                    column: st.name.clone(),
+                    min: st.min,
+                    max: st.max,
+                    dimension: Some(DqDimension::Accuracy),
+                    severity: Some(Severity::High),
+                    rationale: Some(
+                        "Draft numeric bounds inferred from baseline; review and calibrate."
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                });
+            }
+        } else if !st.format_error
+            && !st.distinct_capped
+            && !st.distinct.is_empty()
+            && st.distinct.len() <= INFER_MAX_CATEGORIES
+        {
+            let mut vals: Vec<String> = st.distinct.into_iter().collect();
+            vals.sort();
+            let no_ws = (st.dtype != DataType::Boolean && !st.has_whitespace).then_some(true);
+            rules.push(ColumnRule {
+                column: st.name.clone(),
+                allowed_values: Some(vals),
+                no_whitespace: no_ws,
+                dimension: Some(DqDimension::Validity),
+                severity: Some(Severity::High),
+                rationale: Some(
+                    "Draft allowed-values domain inferred from baseline; review and calibrate."
+                        .to_string(),
+                ),
+                ..Default::default()
+            });
+        }
+    }
+
+    if rules.is_empty() {
+        return Err(Error::InvalidRule(
+            "no rules could be inferred from dataset".to_string(),
+        ));
+    }
+
+    let ruleset = RuleSet {
+        name: Some("Draft DQ Ruleset".to_string()),
+        version: Some("0.1.0".to_string()),
+        description: Some(
+            "Draft rules inferred from baseline dataset. Review and calibrate thresholds before enforcing in CI."
+                .to_string(),
+        ),
+        rules,
+    };
+    validate_rules(&ruleset)?;
+    Ok(ruleset)
 }
 
 #[cfg(test)]
@@ -1530,6 +1731,111 @@ mod tests {
         assert!(report.results[9].detail.contains("after"));
         assert!(!report.results[10].passed); // all-null temporal fails
         assert!(report.results[10].detail.contains("no non-null dates"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn infer_rules_roundtrips_through_validate_and_check() {
+        let path = std::env::temp_dir().join("dataslice_test_infer_rules.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ccy8", DataType::Utf8, false),
+            Field::new("hi_card", DataType::Utf8, false),
+            Field::new("dirty_ws", DataType::Utf8, false),
+            Field::new("amt", DataType::Float64, true),
+            Field::new("dirty_num", DataType::Float64, true),
+            Field::new("all_null", DataType::Float64, true),
+        ]));
+        let ccy8: Vec<&str> = (0..21)
+            .map(|i| ["USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD"][i % 8])
+            .collect();
+        let hi_owned: Vec<String> = (0..21).map(|i| format!("V{i:02}")).collect();
+        let hi_refs: Vec<&str> = hi_owned.iter().map(String::as_str).collect();
+        let dirty_ws: Vec<&str> = (0..21)
+            .map(|i| if i == 0 { "USD " } else { "USD" })
+            .collect();
+        let amt: Vec<Option<f64>> = (0..21)
+            .map(|i| if i == 0 { None } else { Some(i as f64) })
+            .collect();
+        let dirty_num: Vec<Option<f64>> = (0..21)
+            .map(|i| {
+                if i == 0 {
+                    Some(f64::NAN)
+                } else {
+                    Some(i as f64)
+                }
+            })
+            .collect();
+        let all_null: Vec<Option<f64>> = vec![None; 21];
+
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(ccy8)),
+                Arc::new(StringArray::from(hi_refs)),
+                Arc::new(StringArray::from(dirty_ws)),
+                Arc::new(Float64Array::from(amt)),
+                Arc::new(Float64Array::from(dirty_num)),
+                Arc::new(Float64Array::from(all_null)),
+            ],
+        )
+        .unwrap();
+        let file = File::create(&path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let rules = infer_rules(&path).unwrap();
+        validate_rules(&rules).unwrap();
+
+        // Serialized ruleset omits unset optional fields (no `: null` noise)
+        let json = serde_json::to_string_pretty(&rules).unwrap();
+        assert!(
+            !json.contains(": null"),
+            "unexpected null field in:\n{json}"
+        );
+
+        // 8-value categorical infers allowed_values + no_whitespace; 21-value omits allowed_values
+        let ccy_rule = rules
+            .rules
+            .iter()
+            .find(|r| r.column == "ccy8" && r.allowed_values.is_some())
+            .expect("ccy8 should infer allowed_values");
+        assert_eq!(ccy_rule.allowed_values.as_ref().unwrap().len(), 8);
+        assert_eq!(ccy_rule.no_whitespace, Some(true));
+        assert!(rules
+            .rules
+            .iter()
+            .all(|r| !(r.column == "hi_card" && r.allowed_values.is_some())));
+
+        // Dirty whitespace omits no_whitespace; dirty NaN omits min/max bounds
+        let dirty_ws_rule = rules
+            .rules
+            .iter()
+            .find(|r| r.column == "dirty_ws" && r.allowed_values.is_some())
+            .expect("dirty_ws should infer allowed_values");
+        assert!(dirty_ws_rule.no_whitespace.is_none());
+        assert!(rules
+            .rules
+            .iter()
+            .all(|r| !(r.column == "dirty_num" && (r.min.is_some() || r.max.is_some()))));
+        assert!(rules
+            .rules
+            .iter()
+            .all(|r| !(r.column == "all_null" && (r.min.is_some() || r.max.is_some()))));
+
+        let report = check_file(&path, &rules).unwrap();
+        assert!(
+            report.all_passed,
+            "inferred rules must pass baseline: {report:?}"
+        );
+        assert!(report
+            .dimensions
+            .iter()
+            .all(|d| d.status == DimensionStatus::Pass));
+
+        let serialized = serde_json::to_value(&report.dimensions[0]).unwrap();
+        assert_eq!(serialized["status"], "PASS");
 
         let _ = std::fs::remove_file(&path);
     }

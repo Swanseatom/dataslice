@@ -504,10 +504,10 @@ pub fn check_md(report: &CheckReport) -> String {
             "### DQ Dimension Summary\n\n| Dimension | Status | Passed | Failed |\n| :--- | :--- | ---: | ---: |\n",
         );
         for d in &report.dimensions {
-            let status = if d.failed == 0 { "PASS" } else { "FAIL" };
             out.push_str(&format!(
-                "| {} | {status} | {} | {} |\n",
+                "| {} | {} | {} | {} |\n",
                 d.dimension.as_str(),
+                d.status.as_str(),
                 d.passed,
                 d.failed
             ));
@@ -558,7 +558,9 @@ pub fn check_md(report: &CheckReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dataslice_core::check::{DimensionSummary, DqDimension, RuleResult, Severity};
+    use dataslice_core::check::{
+        DimensionStatus, DimensionSummary, DqDimension, RuleResult, Severity,
+    };
 
     fn sample_report(
         name: Option<&str>,
@@ -580,13 +582,13 @@ mod tests {
                     dimension: DqDimension::Uniqueness,
                     passed: 1,
                     failed: 0,
-                    status: "PASS".to_string(),
+                    status: DimensionStatus::Pass,
                 },
                 DimensionSummary {
                     dimension: DqDimension::Validity,
                     passed: 0,
                     failed: 1,
-                    status: "FAIL".to_string(),
+                    status: DimensionStatus::Fail,
                 },
             ],
             results: vec![

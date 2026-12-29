@@ -749,10 +749,13 @@ pub fn write_check(out: &mut impl Write, report: &CheckReport) -> io::Result<()>
             .set_content_arrangement(ContentArrangement::Dynamic)
             .set_header(vec!["Dimension", "Status", "Passed", "Failed"]);
         for d in &report.dimensions {
-            let status_cell = if d.failed == 0 {
-                Cell::new("PASS").fg(Color::Green)
-            } else {
-                Cell::new("FAIL").fg(Color::Red)
+            let status_cell = match d.status {
+                dataslice_core::check::DimensionStatus::Pass => {
+                    Cell::new(d.status.as_str()).fg(Color::Green)
+                }
+                dataslice_core::check::DimensionStatus::Fail => {
+                    Cell::new(d.status.as_str()).fg(Color::Red)
+                }
             };
             dim_table.add_row(vec![
                 Cell::new(d.dimension.as_str()),
@@ -825,7 +828,9 @@ pub fn write_check(out: &mut impl Write, report: &CheckReport) -> io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dataslice_core::check::{DimensionSummary, DqDimension, RuleResult, Severity};
+    use dataslice_core::check::{
+        DimensionStatus, DimensionSummary, DqDimension, RuleResult, Severity,
+    };
 
     #[test]
     fn write_check_sanitizes_controls_and_dedups_version_prefix() {
@@ -842,7 +847,7 @@ mod tests {
                 dimension: DqDimension::Completeness,
                 passed: 1,
                 failed: 1,
-                status: "FAIL".to_string(),
+                status: DimensionStatus::Fail,
             }],
             results: vec![RuleResult {
                 column: "col\x07".to_string(),
