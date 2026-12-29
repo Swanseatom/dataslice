@@ -1,7 +1,7 @@
 //! Cryptographic provenance metadata and streaming SHA-256 hashing for reproducible DQ reports.
 
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -254,6 +254,26 @@ pub fn finalize_provenance(command: &str, snapshot: &RunSnapshot) -> Result<Prov
         });
     }
 
+    // Revalidate every input snapshot after the entire hashing loop finishes so an
+    // earlier input cannot mutate while a later (larger) input is being hashed.
+    for inp in &snapshot.inputs {
+        let final_meta = capture_input(&inp.role, &inp.path)?;
+        #[cfg(unix)]
+        let final_inode_changed = final_meta.dev_ino != inp.dev_ino;
+        #[cfg(not(unix))]
+        let final_inode_changed = false;
+
+        if final_inode_changed
+            || final_meta.size_bytes != inp.size_bytes
+            || final_meta.modified != inp.modified
+        {
+            return Err(Error::Io(io::Error::other(format!(
+                "input file '{}' changed before provenance finalized",
+                inp.path.display()
+            ))));
+        }
+    }
+
     Ok(Provenance {
         run_id: next_run_id(snapshot.start_time),
         timestamp_utc: format_utc_timestamp(snapshot.start_time),
@@ -283,8 +303,17 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// Write a `Provenance` manifest as pretty-printed JSON (with trailing newline).
-/// Refuses to overwrite any file listed in `provenance.inputs` (including hard-link aliases).
+/// Refuses to overwrite any file listed in `provenance.inputs`.
+/// Callers that may handle non-UTF-8 paths should prefer [`write_manifest_checked`].
 pub fn write_manifest(path: &Path, provenance: &Provenance) -> Result<()> {
+    for inp in &provenance.inputs {
+        if inp.path.contains('\u{FFFD}') {
+            return Err(Error::InvalidRule(format!(
+                "provenance contains lossy non-UTF-8 path '{}'; use write_manifest_checked with original Path values",
+                inp.path
+            )));
+        }
+    }
     let input_paths: Vec<std::path::PathBuf> = provenance
         .inputs
         .iter()
@@ -297,8 +326,9 @@ pub fn write_manifest(path: &Path, provenance: &Provenance) -> Result<()> {
     write_manifest_checked(path, provenance, &refs)
 }
 
-/// Write a `Provenance` manifest, checking against the original un-lossy `Path` slices
-/// (protecting non-UTF-8 Unix filenames and hard-link aliases from being overwritten).
+/// Write a `Provenance` manifest atomically via an exclusively created sibling temp file
+/// (`create_new(true)` + `rename`), checking against the original un-lossy `Path` slices.
+/// Never truncates an existing inode (symlink or hard-link target).
 pub fn write_manifest_checked(
     path: &Path,
     provenance: &Provenance,
@@ -314,14 +344,42 @@ pub fn write_manifest_checked(
         }
     }
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p)?;
+            p
         }
-    }
+        _ => Path::new("."),
+    };
+
     let mut json = serde_json::to_string_pretty(provenance)?;
     json.push('\n');
-    fs::write(path, json)?;
+
+    let pid = std::process::id();
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.dataslice-{pid}-{seq}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("manifest")
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let mut tmp = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    if let Err(e) = tmp.write_all(json.as_bytes()).and_then(|()| tmp.sync_all()) {
+        drop(tmp);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Error::Io(e));
+    }
+    drop(tmp);
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Error::Io(e));
+    }
     Ok(())
 }
 

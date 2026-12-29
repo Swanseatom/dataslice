@@ -642,14 +642,18 @@ pub fn print_corr(report: &CorrReport, show_top_only: bool) {
 }
 
 pub fn print_provenance(prov: &Provenance) {
-    println!();
-    println!("{}", "Provenance".bold().cyan());
-    println!(
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = writeln!(out);
+    let _ = writeln!(out, "{}", "Provenance".bold().cyan());
+    let _ = writeln!(
+        out,
         "  run_id: {}  |  time: {}  |  tool: {} v{}  |  cmd: {}",
         prov.run_id, prov.timestamp_utc, prov.tool_name, prov.tool_version, prov.command
     );
     for input in &prov.inputs {
-        println!(
+        let _ = writeln!(
+            out,
             "  {}  {}  ({} | {} bytes)  sha256:{}",
             input.role.bold(),
             input.path,
