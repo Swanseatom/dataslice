@@ -37,6 +37,25 @@ impl OutputFormat {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum SeverityArg {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl SeverityArg {
+    fn into_core(self) -> dataslice_core::check::Severity {
+        match self {
+            SeverityArg::Low => dataslice_core::check::Severity::Low,
+            SeverityArg::Medium => dataslice_core::check::Severity::Medium,
+            SeverityArg::High => dataslice_core::check::Severity::High,
+            SeverityArg::Critical => dataslice_core::check::Severity::Critical,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum CorrMethodArg {
     Pearson,
     Spearman,
@@ -347,6 +366,10 @@ enum Commands {
         #[arg(long)]
         rules: PathBuf,
 
+        /// Minimum failed-rule severity that causes a non-zero exit code (default: fail on any)
+        #[arg(long, value_enum)]
+        fail_on_severity: Option<SeverityArg>,
+
         /// Output format (table, json, md, or html)
         #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
         format: OutputFormat,
@@ -542,6 +565,7 @@ fn main() -> Result<()> {
         Commands::Check {
             file,
             rules,
+            fail_on_severity,
             format,
             json,
             prov,
@@ -558,7 +582,11 @@ fn main() -> Result<()> {
                 html::check_html,
                 render::print_check,
             )?;
-            if !report.all_passed {
+            let should_fail = match fail_on_severity {
+                Some(sev) => report.has_failure_at_or_above(sev.into_core()),
+                None => !report.all_passed,
+            };
+            if should_fail {
                 std::process::exit(1);
             }
         }
@@ -612,5 +640,45 @@ mod tests {
         let a_pos = out.find("\"a_second\"").unwrap();
         let p_pos = out.find("\"provenance\"").unwrap();
         assert!(z_pos < a_pos && a_pos < p_pos);
+    }
+
+    #[test]
+    fn parses_fail_on_severity_flag_and_rejects_invalid() {
+        use dataslice_core::check::Severity;
+        for (raw, expected) in [
+            ("low", Severity::Low),
+            ("medium", Severity::Medium),
+            ("high", Severity::High),
+            ("critical", Severity::Critical),
+        ] {
+            let cli = Cli::try_parse_from([
+                "dataslice",
+                "check",
+                "data.parquet",
+                "--rules",
+                "rules.json",
+                "--fail-on-severity",
+                raw,
+            ])
+            .unwrap();
+            match cli.command {
+                Commands::Check {
+                    fail_on_severity, ..
+                } => {
+                    assert_eq!(fail_on_severity.unwrap().into_core(), expected);
+                }
+                _ => panic!("expected Check command"),
+            }
+        }
+        assert!(Cli::try_parse_from([
+            "dataslice",
+            "check",
+            "data.parquet",
+            "--rules",
+            "rules.json",
+            "--fail-on-severity",
+            "blocker",
+        ])
+        .is_err());
     }
 }

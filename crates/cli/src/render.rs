@@ -716,24 +716,98 @@ pub fn print_check(report: &CheckReport) -> io::Result<()> {
             report.failed_count.to_string()
         },
     )?;
+    fn non_empty(opt: &Option<String>) -> Option<&str> {
+        opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+    let label = match (
+        non_empty(&report.ruleset_name),
+        non_empty(&report.ruleset_version),
+    ) {
+        (Some(n), Some(v)) => Some(format!("{n} (v{v})")),
+        (Some(n), None) => Some(n.to_string()),
+        (None, Some(v)) => Some(format!("v{v}")),
+        (None, None) => None,
+    };
+    if let Some(label) = label {
+        writeln!(out, "  ruleset: {}", label.bold())?;
+    }
+    if let Some(desc) = non_empty(&report.ruleset_description) {
+        writeln!(out, "  {desc}")?;
+    }
+
+    if !report.dimensions.is_empty() {
+        writeln!(out)?;
+        writeln!(out, "{}", "DQ Dimension Summary".bold())?;
+        let mut dim_table = Table::new();
+        dim_table
+            .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
+            .set_content_arrangement(ContentArrangement::Dynamic)
+            .set_header(vec!["Dimension", "Status", "Passed", "Failed"]);
+        for d in &report.dimensions {
+            let status_cell = if d.failed == 0 {
+                Cell::new("PASS").fg(Color::Green)
+            } else {
+                Cell::new("FAIL").fg(Color::Red)
+            };
+            dim_table.add_row(vec![
+                Cell::new(d.dimension.as_str()),
+                status_cell,
+                Cell::new(d.passed),
+                Cell::new(d.failed),
+            ]);
+        }
+        writeln!(out, "{dim_table}")?;
+    }
+
+    let has_rationale = report
+        .results
+        .iter()
+        .any(|r| non_empty(&r.rationale).is_some());
     writeln!(out)?;
+    writeln!(out, "{}", "Rule Results".bold())?;
     let mut table = Table::new();
+    let mut headers = vec![
+        "Status",
+        "Severity",
+        "Dimension",
+        "Column",
+        "Rule",
+        "Detail",
+    ];
+    if has_rationale {
+        headers.push("Rationale");
+    }
     table
         .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
         .set_content_arrangement(ContentArrangement::Dynamic)
-        .set_header(vec!["Status", "Column", "Rule", "Detail"]);
+        .set_header(headers);
     for r in &report.results {
         let status = if r.passed {
             Cell::new("PASS").fg(Color::Green)
         } else {
             Cell::new("FAIL").fg(Color::Red)
         };
-        table.add_row(vec![
+        let sev_cell = match r.severity {
+            dataslice_core::check::Severity::Critical => {
+                Cell::new(r.severity.as_str()).fg(Color::Red)
+            }
+            dataslice_core::check::Severity::High => {
+                Cell::new(r.severity.as_str()).fg(Color::Yellow)
+            }
+            _ => Cell::new(r.severity.as_str()),
+        };
+        let mut row = vec![
             status,
+            sev_cell,
+            Cell::new(r.dimension.as_str()),
             Cell::new(&r.column),
             Cell::new(&r.check),
             Cell::new(&r.detail),
-        ]);
+        ];
+        if has_rationale {
+            row.push(Cell::new(non_empty(&r.rationale).unwrap_or("")));
+        }
+        table.add_row(row);
     }
     writeln!(out, "{table}")?;
     Ok(())

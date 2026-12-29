@@ -11,6 +11,7 @@ fn md_cell(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
+            '\\' => out.push_str("\\\\"),
             '|' => out.push_str("\\|"),
             '\n' | '\r' => out.push(' '),
             '`' => out.push_str("\\`"),
@@ -20,6 +21,10 @@ fn md_cell(s: &str) -> String {
         }
     }
     out
+}
+
+fn non_empty(opt: &Option<String>) -> Option<&str> {
+    opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// Format text as a CommonMark inline code span safe inside a Markdown table cell.
@@ -439,17 +444,147 @@ pub fn provenance_md(prov: &Provenance) -> String {
 pub fn check_md(report: &CheckReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "## dataslice check: `{}`\n\n- **Rows:** {} | **Passed:** {} | **Failed:** {}\n\n| Status | Column | Rule | Detail |\n| :--- | :--- | :--- | :--- |\n",
+        "## dataslice check: `{}`\n\n- **Rows:** {} | **Passed:** {} | **Failed:** {}\n",
         report.path, report.rows, report.passed_count, report.failed_count
     ));
+    match (
+        non_empty(&report.ruleset_name),
+        non_empty(&report.ruleset_version),
+    ) {
+        (Some(n), Some(v)) => {
+            out.push_str(&format!(
+                "- **Ruleset:** {} (v{})\n",
+                md_cell(n),
+                md_cell(v)
+            ));
+        }
+        (Some(n), None) => out.push_str(&format!("- **Ruleset:** {}\n", md_cell(n))),
+        (None, Some(v)) => out.push_str(&format!("- **Ruleset:** v{}\n", md_cell(v))),
+        (None, None) => {}
+    }
+    if let Some(desc) = non_empty(&report.ruleset_description) {
+        out.push_str(&format!("- **Description:** {}\n", md_cell(desc)));
+    }
+    out.push('\n');
+
+    if !report.dimensions.is_empty() {
+        out.push_str(
+            "### DQ Dimension Summary\n\n| Dimension | Status | Passed | Failed |\n| :--- | :--- | ---: | ---: |\n",
+        );
+        for d in &report.dimensions {
+            let status = if d.failed == 0 { "PASS" } else { "FAIL" };
+            out.push_str(&format!(
+                "| {} | {status} | {} | {} |\n",
+                d.dimension.as_str(),
+                d.passed,
+                d.failed
+            ));
+        }
+        out.push('\n');
+    }
+
+    let has_rationale = report
+        .results
+        .iter()
+        .any(|r| non_empty(&r.rationale).is_some());
+    out.push_str("### Rule Results\n\n");
+    if has_rationale {
+        out.push_str(
+            "| Status | Severity | Dimension | Column | Rule | Detail | Rationale |\n| :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n",
+        );
+    } else {
+        out.push_str(
+            "| Status | Severity | Dimension | Column | Rule | Detail |\n| :--- | :--- | :--- | :--- | :--- | :--- |\n",
+        );
+    }
     for r in &report.results {
         let status = if r.passed { "PASS" } else { "FAIL" };
-        out.push_str(&format!(
-            "| {status} | {} | {} | {} |\n",
-            md_code(&r.column),
-            md_code(&r.check),
-            md_cell(&r.detail)
-        ));
+        if has_rationale {
+            out.push_str(&format!(
+                "| {status} | {} | {} | {} | {} | {} | {} |\n",
+                r.severity.as_str(),
+                r.dimension.as_str(),
+                md_code(&r.column),
+                md_code(&r.check),
+                md_cell(&r.detail),
+                md_cell(non_empty(&r.rationale).unwrap_or(""))
+            ));
+        } else {
+            out.push_str(&format!(
+                "| {status} | {} | {} | {} | {} | {} |\n",
+                r.severity.as_str(),
+                r.dimension.as_str(),
+                md_code(&r.column),
+                md_code(&r.check),
+                md_cell(&r.detail)
+            ));
+        }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dataslice_core::check::{DqDimension, RuleResult, Severity};
+
+    fn sample_report(
+        name: Option<&str>,
+        version: Option<&str>,
+        desc: Option<&str>,
+        rationale: Option<&str>,
+    ) -> CheckReport {
+        CheckReport {
+            path: "data.parquet".to_string(),
+            ruleset_name: name.map(str::to_string),
+            ruleset_version: version.map(str::to_string),
+            ruleset_description: desc.map(str::to_string),
+            rows: 10,
+            passed_count: 1,
+            failed_count: 0,
+            all_passed: true,
+            dimensions: vec![],
+            results: vec![RuleResult {
+                column: "id".to_string(),
+                check: "unique".to_string(),
+                dimension: DqDimension::Uniqueness,
+                severity: Severity::Critical,
+                rationale: rationale.map(str::to_string),
+                passed: true,
+                detail: "all unique".to_string(),
+            }],
+        }
+    }
+
+    #[test]
+    fn check_md_escapes_hostile_metadata_and_rationale() {
+        let report = sample_report(
+            Some("Credit | Rules"),
+            Some("1.0 <script>alert(1)</script>"),
+            Some("Line1\nLine2"),
+            Some("Must match a\\|b and \\`code\\`"),
+        );
+        let md = check_md(&report);
+        assert!(md.contains("### Rule Results"));
+        assert!(md.contains("Credit \\| Rules"));
+        assert!(md.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!md.contains("<script>"));
+        assert!(md.contains("Line1 Line2"));
+        assert!(md.contains("a\\\\\\|b"));
+        assert!(md.contains("\\\\\\`code\\\\\\`"));
+    }
+
+    #[test]
+    fn check_md_handles_version_only_and_blank_metadata() {
+        let ver_only = sample_report(None, Some("2.1"), None, Some("   "));
+        let md = check_md(&ver_only);
+        assert!(md.contains("- **Ruleset:** v2.1\n"));
+        assert!(!md.contains("| Rationale |"));
+
+        let blank = sample_report(Some(""), Some("  "), Some("\t"), Some(""));
+        let md_blank = check_md(&blank);
+        assert!(!md_blank.contains("**Ruleset:**"));
+        assert!(!md_blank.contains("**Description:**"));
+        assert!(!md_blank.contains("| Rationale |"));
+    }
 }
