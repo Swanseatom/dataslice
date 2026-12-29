@@ -10,6 +10,7 @@ use dataslice_core::provenance::{
 };
 use serde::Serialize;
 
+mod evidence;
 mod fmt;
 mod html;
 mod markdown;
@@ -392,6 +393,44 @@ enum Commands {
         prov: ProvenanceArgs,
     },
 
+    /// Generate a self-contained DQ evidence dossier (HTML, Markdown, JSON, and SHA-256 manifest)
+    Evidence {
+        /// Path to Parquet or CSV file
+        file: PathBuf,
+
+        /// Path to JSON rules file
+        #[arg(long)]
+        rules: PathBuf,
+
+        /// Output directory for report.html, report.md, report.json, and manifest.json
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Optional baseline dataset to include a drift/restatement diff section
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+
+        /// Optional primary key column for baseline restatement diff
+        #[arg(long, requires = "baseline")]
+        key: Option<String>,
+
+        /// Optional date column for date coverage and drift analysis
+        #[arg(long)]
+        date_col: Option<String>,
+
+        /// Use bounded-memory streaming t-digest mode for numeric profiling
+        #[arg(long)]
+        streaming: bool,
+
+        /// Auto-enable streaming mode when estimated numeric memory reaches this many MiB (0 disables)
+        #[arg(long, default_value_t = DEFAULT_STREAMING_THRESHOLD_MB)]
+        streaming_threshold_mb: u64,
+
+        /// Minimum failed-rule severity that causes a non-zero exit code (default: fail on any)
+        #[arg(long, value_enum)]
+        fail_on_severity: Option<SeverityArg>,
+    },
+
     /// Generate synthetic messy Parquet datasets for demos and benchmarks (no Python needed)
     Gen {
         /// Output directory for trades_v1.parquet, trades_v2.parquet, counterparties.parquet
@@ -596,6 +635,43 @@ fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
+        Commands::Evidence {
+            file,
+            rules,
+            out,
+            baseline,
+            key,
+            date_col,
+            streaming,
+            streaming_threshold_mb,
+            fail_on_severity,
+        } => {
+            let use_streaming = should_stream(&file, streaming, streaming_threshold_mb);
+            let report = evidence::run_evidence(&evidence::EvidenceArgs {
+                file: &file,
+                rules: &rules,
+                out_dir: &out,
+                baseline: baseline.as_deref(),
+                key: key.as_deref(),
+                date_col: date_col.as_deref(),
+                streaming: use_streaming,
+            })?;
+            let out_disp = fmt::sanitize_term(&out.display().to_string());
+            let summary = format!(
+                "Evidence dossier written to {out_disp} ({} passed, {} failed)\n  - {}\n  - {}\n  - {}\n  - {}\n  {}\n",
+                report.passed_count,
+                report.failed_count,
+                fmt::sanitize_term(&out.join("report.html").display().to_string()),
+                fmt::sanitize_term(&out.join("report.md").display().to_string()),
+                fmt::sanitize_term(&out.join("report.json").display().to_string()),
+                fmt::sanitize_term(&out.join("manifest.json").display().to_string()),
+                evidence::DISCLAIMER,
+            );
+            write_stdout_ignore_broken_pipe(summary.as_bytes())?;
+            if should_fail_check(&report, fail_on_severity) {
+                std::process::exit(1);
+            }
+        }
         Commands::Gen { out, rows, seed } => {
             let report = dataslice_core::gen::generate_sample_datasets(&out, rows, seed)?;
             println!(
@@ -727,5 +803,37 @@ mod tests {
         assert!(should_fail_check(&report, Some(SeverityArg::Medium)));
         assert!(!should_fail_check(&report, Some(SeverityArg::High)));
         assert!(!should_fail_check(&report, Some(SeverityArg::Critical)));
+    }
+
+    #[test]
+    fn evidence_cli_requires_baseline_for_key() {
+        assert!(Cli::try_parse_from([
+            "dataslice",
+            "evidence",
+            "data.parquet",
+            "--rules",
+            "rules.json",
+            "--out",
+            "dossier",
+            "--key",
+            "trade_id",
+        ])
+        .is_err());
+
+        assert!(Cli::try_parse_from([
+            "dataslice",
+            "evidence",
+            "data.parquet",
+            "--rules",
+            "rules.json",
+            "--out",
+            "dossier",
+            "--baseline",
+            "base.parquet",
+            "--key",
+            "trade_id",
+            "--streaming",
+        ])
+        .is_ok());
     }
 }

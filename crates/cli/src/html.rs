@@ -6,7 +6,7 @@ use dataslice_core::join::JoinCheckReport;
 use dataslice_core::profile::{ColumnKind, ProfileReport};
 use dataslice_core::provenance::Provenance;
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -21,7 +21,7 @@ fn esc(s: &str) -> String {
     out
 }
 
-fn wrap_page(title: &str, body: &str) -> String {
+pub(crate) fn wrap_page(title: &str, body: &str) -> String {
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -38,13 +38,14 @@ fn wrap_page(title: &str, body: &str) -> String {
   table {{ border-collapse: collapse; width: 100%; font-size: 0.9rem; margin-top: 0.5rem; }}
   th, td {{ border: 1px solid color-mix(in srgb, currentColor 18%, transparent); padding: 0.45rem 0.65rem; text-align: left; }}
   th {{ background: color-mix(in srgb, currentColor 6%, transparent); font-weight: 600; }}
-  code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85em; }}
+  code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85em; overflow-wrap: anywhere; }}
   .num {{ text-align: right; font-variant-numeric: tabular-nums; }}
   .badge {{ display: inline-block; padding: 0.1rem 0.45rem; border-radius: 4px; font-size: 0.78rem; font-weight: 600; }}
   .pass {{ background: #dcfce7; color: #166534; }}
   .fail {{ background: #fee2e2; color: #991b1b; }}
   .warn {{ background: #fef3c7; color: #92400e; }}
   ul.warns {{ padding-left: 1.2rem; }}
+  @media print {{ :root {{ color-scheme: light; }} body {{ margin: 0; max-width: none; }} }}
 </style>
 </head>
 <body>
@@ -57,6 +58,11 @@ fn wrap_page(title: &str, body: &str) -> String {
 }
 
 pub fn profile_html(report: &ProfileReport) -> String {
+    let b = profile_body_html(report);
+    wrap_page(&format!("dataslice profile - {}", report.path), &b)
+}
+
+pub(crate) fn profile_body_html(report: &ProfileReport) -> String {
     let mode = if report.streaming {
         "streaming (t-digest)"
     } else {
@@ -217,10 +223,15 @@ pub fn profile_html(report: &ProfileReport) -> String {
         }
         b.push_str("</tbody></table>");
     }
-    wrap_page(&format!("dataslice profile - {}", report.path), &b)
+    b
 }
 
 pub fn diff_html(report: &DiffReport) -> String {
+    let b = diff_body_html(report);
+    wrap_page("dataslice diff", &b)
+}
+
+pub(crate) fn diff_body_html(report: &DiffReport) -> String {
     let mut b = format!(
         "<h1>dataslice diff: <code>{}</code> &rarr; <code>{}</code></h1><div class=\"meta\">Rows: {} &rarr; {} ({:+} | {:+.1}%)</div>",
         esc(&report.left_path),
@@ -348,7 +359,7 @@ pub fn diff_html(report: &DiffReport) -> String {
             b.push_str("</tbody></table>");
         }
     }
-    wrap_page("dataslice diff", &b)
+    b
 }
 
 pub fn join_html(report: &JoinCheckReport) -> String {
@@ -469,6 +480,11 @@ pub fn append_provenance_html(mut page: String, prov: &Provenance) -> String {
 }
 
 pub fn check_html(report: &CheckReport) -> String {
+    let b = check_body_html(report);
+    wrap_page("dataslice check", &b)
+}
+
+pub(crate) fn check_body_html(report: &CheckReport) -> String {
     let mut b = format!(
         "<h1>dataslice check: <code>{}</code></h1><div class=\"meta\">Rows: {} &middot; Passed: {} &middot; Failed: {}</div>",
         esc(&report.path),
@@ -552,7 +568,7 @@ pub fn check_html(report: &CheckReport) -> String {
         b.push_str("</tr>");
     }
     b.push_str("</tbody></table>");
-    wrap_page("dataslice check", &b)
+    b
 }
 
 #[cfg(test)]
