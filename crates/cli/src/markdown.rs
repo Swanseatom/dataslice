@@ -361,13 +361,15 @@ pub fn diff_md(report: &DiffReport) -> String {
 pub fn join_md(report: &JoinCheckReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "## dataslice join-check: `{}` ⋈ `{}` (on `{}`)\n\n",
-        report.left_path, report.right_path, report.on
+        "## dataslice join-check: {} ⋈ {} (on {})\n\n",
+        md_code(&report.left_path),
+        md_code(&report.right_path),
+        md_code(&report.on)
     ));
     out.push_str(&format!(
-        "- **Key dtype:** `{}` vs `{}` ({})\n- **Match rate:** {:.1}% ({}/{})\n- **Orphan distinct keys:** {}{}\n- **Est. left-join rows:** {} (fan-out: {:+} | {:+.1}%)\n",
-        report.left.dtype,
-        report.right.dtype,
+        "- **Key dtype:** {} vs {} ({})\n- **Match rate:** {:.1}% ({}/{})\n- **Orphan distinct keys:** {}{}\n- **Est. left-join rows:** {} (fan-out: {:+} | {:+.1}%)\n",
+        md_code(&report.left.dtype),
+        md_code(&report.right.dtype),
         if report.dtype_mismatch { "mismatch" } else { "matched" },
         report.matched_left_row_pct,
         report.matched_left_rows,
@@ -404,7 +406,7 @@ pub fn join_md(report: &JoinCheckReport) -> String {
     if !report.warnings.is_empty() {
         out.push_str("\n### Warnings\n");
         for w in &report.warnings {
-            out.push_str(&format!("- {w}\n"));
+            out.push_str(&format!("- {}\n", md_cell(w)));
         }
     }
     out
@@ -417,9 +419,16 @@ pub fn corr_md(report: &CorrReport) -> String {
         CorrMethod::Spearman => "Spearman ρ",
     };
     out.push_str(&format!(
-        "## dataslice corr: `{}` ({})\n\n| Column A | Column B | {label} | n |\n| :--- | :--- | ---: | ---: |\n",
-        report.path,
+        "## dataslice corr: {} ({})\n\n",
+        md_code(&report.path),
         report.method.as_str()
+    ));
+    if report.top_pairs.is_empty() {
+        out.push_str("- No correlated numeric column pairs.\n");
+        return out;
+    }
+    out.push_str(&format!(
+        "| Column A | Column B | {label} | n |\n| :--- | :--- | ---: | ---: |\n"
     ));
     for p in &report.top_pairs {
         out.push_str(&format!(
@@ -639,5 +648,60 @@ mod tests {
         assert!(!md_blank.contains("**Ruleset:**"));
         assert!(!md_blank.contains("**Description:**"));
         assert!(!md_blank.contains("| Rationale |"));
+    }
+
+    #[test]
+    fn join_md_and_corr_md_escape_hostile_inputs_and_handle_empty_corr() {
+        use dataslice_core::join::JoinSideStats;
+        let side = JoinSideStats {
+            total_rows: 1,
+            dtype: "Utf8`inject\n".to_string(),
+            null_keys: 0,
+            non_null_keys: 1,
+            distinct_keys: 1,
+            whitespace_keys: 0,
+            duplicate_distinct_keys: 0,
+            max_multiplicity: 1,
+        };
+        let join_report = JoinCheckReport {
+            left_path: "left`.parquet".to_string(),
+            right_path: "right\n.parquet".to_string(),
+            on: "id`col".to_string(),
+            dtype_mismatch: false,
+            left: side.clone(),
+            right: side,
+            matched_left_rows: 1,
+            matched_left_row_pct: 100.0,
+            matched_left_distinct_keys: 1,
+            unmatched_left_distinct_keys: 0,
+            sample_orphan_keys: vec![],
+            estimated_left_join_rows: 1,
+            fanout_rows: 0,
+            fanout_pct: 0.0,
+            has_fanout: false,
+            date_overlap: None,
+            warnings: vec!["<script>alert(1)</script> [x](javascript:alert(1))".to_string()],
+        };
+        let jmd = join_md(&join_report);
+        assert!(jmd.contains("``left`.parquet``"));
+        assert!(jmd.contains("`right .parquet`"));
+        assert!(jmd.contains("``id`col``"));
+        assert!(jmd.contains("``Utf8`inject ``"));
+        assert!(jmd.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(jmd.contains("\\[x\\](javascript:alert(1))"));
+        assert!(!jmd.contains("<script>"));
+
+        let corr_report = CorrReport {
+            path: "a`.parquet".to_string(),
+            method: CorrMethod::Pearson,
+            rows: 1,
+            columns: vec![],
+            matrix: vec![],
+            top_pairs: vec![],
+        };
+        let cmd = corr_md(&corr_report);
+        assert!(cmd.contains("``a`.parquet``"));
+        assert!(cmd.contains("No correlated numeric column pairs."));
+        assert!(!cmd.contains("| Column A |"));
     }
 }

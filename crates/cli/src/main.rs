@@ -414,6 +414,26 @@ enum Commands {
         #[arg(long, requires = "baseline")]
         key: Option<String>,
 
+        /// Optional lookup table to include a referential-integrity join-check section
+        #[arg(long, requires = "on")]
+        lookup: Option<PathBuf>,
+
+        /// Join key column for --lookup referential-integrity check
+        #[arg(long, requires = "lookup", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        on: Option<String>,
+
+        /// Fail with non-zero exit code if --lookup duplicate keys cause fan-out
+        #[arg(long, requires = "lookup")]
+        fail_on_fanout: bool,
+
+        /// Include a numeric correlation matrix and top correlated pairs section
+        #[arg(long)]
+        corr: bool,
+
+        /// Correlation method when --corr is enabled (pearson or spearman)
+        #[arg(long, value_enum, default_value_t = CorrMethodArg::Pearson, requires = "corr")]
+        corr_method: CorrMethodArg,
+
         /// Optional date column for date coverage and drift analysis
         #[arg(long)]
         date_col: Option<String>,
@@ -641,26 +661,35 @@ fn main() -> Result<()> {
             out,
             baseline,
             key,
+            lookup,
+            on,
+            fail_on_fanout,
+            corr,
+            corr_method,
             date_col,
             streaming,
             streaming_threshold_mb,
             fail_on_severity,
         } => {
             let use_streaming = should_stream(&file, streaming, streaming_threshold_mb);
-            let report = evidence::run_evidence(&evidence::EvidenceArgs {
+            let outcome = evidence::run_evidence(&evidence::EvidenceArgs {
                 file: &file,
                 rules: &rules,
                 out_dir: &out,
                 baseline: baseline.as_deref(),
                 key: key.as_deref(),
+                lookup: lookup.as_deref(),
+                on: on.as_deref(),
+                corr,
+                corr_method: corr_method.into(),
                 date_col: date_col.as_deref(),
                 streaming: use_streaming,
             })?;
             let out_disp = fmt::sanitize_term(&out.display().to_string());
             let summary = format!(
                 "Evidence dossier written to {out_disp} ({} passed, {} failed)\n  - {}\n  - {}\n  - {}\n  - {}\n  {}\n",
-                report.passed_count,
-                report.failed_count,
+                outcome.check.passed_count,
+                outcome.check.failed_count,
                 fmt::sanitize_term(&out.join("report.html").display().to_string()),
                 fmt::sanitize_term(&out.join("report.md").display().to_string()),
                 fmt::sanitize_term(&out.join("report.json").display().to_string()),
@@ -668,7 +697,14 @@ fn main() -> Result<()> {
                 evidence::DISCLAIMER,
             );
             write_stdout_ignore_broken_pipe(summary.as_bytes())?;
-            if should_fail_check(&report, fail_on_severity) {
+            let mut failed = should_fail_check(&outcome.check, fail_on_severity);
+            if let (true, Some((rows, pct))) = (fail_on_fanout, outcome.join_fanout) {
+                eprintln!(
+                    "FAIL: join fan-out detected in lookup check ({rows:+} rows | {pct:+.1}%)."
+                );
+                failed = true;
+            }
+            if failed {
                 std::process::exit(1);
             }
         }
@@ -833,6 +869,87 @@ mod tests {
             "--key",
             "trade_id",
             "--streaming",
+        ])
+        .is_ok());
+
+        // --lookup / --on / --fail-on-fanout pairings
+        assert!(Cli::try_parse_from([
+            "dataslice",
+            "evidence",
+            "data.parquet",
+            "--rules",
+            "rules.json",
+            "--out",
+            "dossier",
+            "--lookup",
+            "cp.parquet",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "dataslice",
+            "evidence",
+            "data.parquet",
+            "--rules",
+            "rules.json",
+            "--out",
+            "dossier",
+            "--on",
+            "counterparty_id",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "dataslice",
+            "evidence",
+            "data.parquet",
+            "--rules",
+            "rules.json",
+            "--out",
+            "dossier",
+            "--fail-on-fanout",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "dataslice",
+            "evidence",
+            "data.parquet",
+            "--rules",
+            "rules.json",
+            "--out",
+            "dossier",
+            "--corr-method",
+            "spearman",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "dataslice",
+            "evidence",
+            "data.parquet",
+            "--rules",
+            "rules.json",
+            "--out",
+            "dossier",
+            "--lookup",
+            "cp.parquet",
+            "--on",
+            "",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "dataslice",
+            "evidence",
+            "data.parquet",
+            "--rules",
+            "rules.json",
+            "--out",
+            "dossier",
+            "--lookup",
+            "cp.parquet",
+            "--on",
+            "counterparty_id",
+            "--fail-on-fanout",
+            "--corr",
+            "--corr-method",
+            "spearman",
         ])
         .is_ok());
     }
