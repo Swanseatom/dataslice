@@ -2,7 +2,9 @@ use std::path::Path;
 
 use anyhow::Result;
 use dataslice_core::check::{self, CheckReport};
+use dataslice_core::corr::{self, CorrMethod, CorrReport};
 use dataslice_core::diff::{self, DiffReport};
+use dataslice_core::join::{self, JoinCheckReport};
 use dataslice_core::profile::{self, ProfileOptions, ProfileReport};
 use dataslice_core::provenance::{
     finalize_provenance, sha256_bytes, snapshot_inputs, validate_out_dir_for_snapshot,
@@ -22,6 +24,10 @@ pub struct EvidenceReport {
     pub profile: ProfileReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diff: Option<DiffReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join_check: Option<JoinCheckReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corr: Option<CorrReport>,
     pub provenance: Provenance,
     pub disclaimer: &'static str,
 }
@@ -40,8 +46,18 @@ pub struct EvidenceArgs<'a> {
     pub out_dir: &'a Path,
     pub baseline: Option<&'a Path>,
     pub key: Option<&'a str>,
+    pub lookup: Option<&'a Path>,
+    pub on: Option<&'a str>,
+    pub corr: bool,
+    pub corr_method: CorrMethod,
     pub date_col: Option<&'a str>,
     pub streaming: bool,
+}
+
+pub struct EvidenceOutcome {
+    pub check: CheckReport,
+    /// `(fanout_rows, fanout_pct)` when `--lookup` detected duplicate-key fan-out.
+    pub join_fanout: Option<(i64, f64)>,
 }
 
 fn build_evidence_md(report: &EvidenceReport) -> String {
@@ -53,6 +69,14 @@ fn build_evidence_md(report: &EvidenceReport) -> String {
     if let Some(ref diff) = report.diff {
         out.push_str("\n---\n\n");
         out.push_str(&markdown::diff_md(diff));
+    }
+    if let Some(ref join_check) = report.join_check {
+        out.push_str("\n---\n\n");
+        out.push_str(&markdown::join_md(join_check));
+    }
+    if let Some(ref corr) = report.corr {
+        out.push_str("\n---\n\n");
+        out.push_str(&markdown::corr_md(corr));
     }
     out.push_str("\n---\n");
     out.push_str(&markdown::provenance_md_with_heading(
@@ -72,6 +96,14 @@ fn build_evidence_html(report: &EvidenceReport) -> String {
     if let Some(ref diff) = report.diff {
         body.push_str("<hr style=\"margin:2rem 0;opacity:0.25\" />");
         body.push_str(&html::diff_body_html(diff));
+    }
+    if let Some(ref join_check) = report.join_check {
+        body.push_str("<hr style=\"margin:2rem 0;opacity:0.25\" />");
+        body.push_str(&html::join_body_html(join_check));
+    }
+    if let Some(ref corr) = report.corr {
+        body.push_str("<hr style=\"margin:2rem 0;opacity:0.25\" />");
+        body.push_str(&html::corr_body_html(corr));
     }
     body.push_str("<hr style=\"margin:2rem 0;opacity:0.25\" />");
     body.push_str(&html::provenance_html_fragment(&report.provenance));
@@ -93,11 +125,24 @@ fn output_entry(role: &str, path: &Path, format: &str, bytes: &[u8]) -> FileProv
 }
 
 /// Generate a self-contained evidence dossier (`report.html`, `report.md`, `report.json`,
-/// and `manifest.json`) in `args.out_dir`. Returns the `CheckReport` so the caller can
-/// apply `--fail-on-severity` exit-code gating after all artifacts are safely written.
-pub fn run_evidence(args: &EvidenceArgs<'_>) -> Result<CheckReport> {
+/// and `manifest.json`) in `args.out_dir`. Returns the `EvidenceOutcome` so the caller can
+/// apply `--fail-on-severity` / `--fail-on-fanout` exit-code gating after all artifacts
+/// are safely written.
+pub fn run_evidence(args: &EvidenceArgs<'_>) -> Result<EvidenceOutcome> {
     if args.key.is_some() && args.baseline.is_none() {
         anyhow::bail!("--key requires --baseline");
+    }
+    if args.key.is_some_and(|s| s.trim().is_empty()) {
+        anyhow::bail!("--key column name must not be empty");
+    }
+    if args.lookup.is_some() && args.on.is_none() {
+        anyhow::bail!("--lookup requires --on <COLUMN>");
+    }
+    if args.on.is_some() && args.lookup.is_none() {
+        anyhow::bail!("--on requires --lookup <FILE>");
+    }
+    if args.on.is_some_and(|s| s.trim().is_empty()) {
+        anyhow::bail!("--on column name must not be empty");
     }
     if args.out_dir.as_os_str().is_empty() {
         anyhow::bail!("--out directory path must not be empty");
@@ -106,6 +151,9 @@ pub fn run_evidence(args: &EvidenceArgs<'_>) -> Result<CheckReport> {
     let mut inputs: Vec<(&str, &Path)> = vec![("input", args.file), ("rules", args.rules)];
     if let Some(baseline) = args.baseline {
         inputs.push(("baseline", baseline));
+    }
+    if let Some(lookup) = args.lookup {
+        inputs.push(("lookup", lookup));
     }
     let snap = snapshot_inputs(&inputs)?;
 
@@ -131,13 +179,32 @@ pub fn run_evidence(args: &EvidenceArgs<'_>) -> Result<CheckReport> {
         )?),
         None => None,
     };
+    let join_report = match (args.lookup, args.on) {
+        (Some(lookup), Some(on)) => Some(join::check_join(args.file, lookup, on, None)?),
+        _ => None,
+    };
+    let corr_report = if args.corr {
+        Some(corr::correlate_file_with_method(
+            args.file,
+            None,
+            args.corr_method,
+        )?)
+    } else {
+        None
+    };
 
     let provenance = finalize_provenance("evidence", &snap)?;
     let check_for_return = check_report.clone();
+    let join_fanout = join_report
+        .as_ref()
+        .filter(|j| j.has_fanout)
+        .map(|j| (j.fanout_rows, j.fanout_pct));
     let evidence = EvidenceReport {
         check: check_report,
         profile: profile_report,
         diff: diff_report,
+        join_check: join_report,
+        corr: corr_report,
         provenance: provenance.clone(),
         disclaimer: DISCLAIMER,
     };
@@ -187,7 +254,10 @@ pub fn run_evidence(args: &EvidenceArgs<'_>) -> Result<CheckReport> {
         &snap,
     )?;
 
-    Ok(check_for_return)
+    Ok(EvidenceOutcome {
+        check: check_for_return,
+        join_fanout,
+    })
 }
 
 #[cfg(test)]
@@ -211,28 +281,37 @@ mod tests {
         dataslice_core::gen::generate_sample_datasets(&fixtures_dir, 200, 42).unwrap();
         let v1 = fixtures_dir.join("trades_v1.parquet");
         let v2 = fixtures_dir.join("trades_v2.parquet");
+        let cp = fixtures_dir.join("counterparties.parquet");
         let rules = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
             .join("rules")
             .join("credit_irb_template.json");
 
-        let report = run_evidence(&EvidenceArgs {
+        let outcome = run_evidence(&EvidenceArgs {
             file: &v2,
             rules: &rules,
             out_dir: &out_dir,
             baseline: Some(&v1),
             key: Some("trade_id"),
+            lookup: Some(&cp),
+            on: Some("counterparty_id"),
+            corr: true,
+            corr_method: CorrMethod::Spearman,
             date_col: Some("as_of_date"),
             streaming: true,
         })
         .unwrap();
 
         assert_eq!(
-            report.ruleset_name.as_deref(),
+            outcome.check.ruleset_name.as_deref(),
             Some("Credit IRB Template Ruleset")
         );
-        assert!(!report.dimensions.is_empty());
+        assert!(!outcome.check.dimensions.is_empty());
+        assert!(
+            outcome.join_fanout.is_some(),
+            "generated counterparties.parquet contains duplicate keys causing fan-out"
+        );
 
         for name in DOSSIER_FILES {
             assert!(out_dir.join(name).exists(), "missing {name}");
@@ -247,8 +326,16 @@ mod tests {
             "report.json and manifest.json run_id must match"
         );
         assert_eq!(report_json["profile"]["streaming"], true);
+        assert!(report_json.get("join_check").is_some());
+        assert!(report_json.get("corr").is_some());
+        assert_eq!(report_json["corr"]["method"], "spearman");
         assert_eq!(manifest["disclaimer"].as_str(), Some(DISCLAIMER));
-        assert_eq!(manifest["inputs"].as_array().unwrap().len(), 3);
+        assert_eq!(manifest["inputs"].as_array().unwrap().len(), 4);
+        assert!(manifest["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["role"] == "lookup"));
         let outputs = manifest["outputs"].as_array().unwrap();
         assert_eq!(outputs.len(), 3);
         for entry in outputs {
@@ -270,10 +357,14 @@ mod tests {
         assert_eq!(html.matches("</body>").count(), 1);
         assert!(html.contains(DISCLAIMER));
         assert!(html.contains("DQ Dimension Summary"));
+        assert!(html.contains("dataslice join-check"));
+        assert!(html.contains("dataslice corr"));
         assert!(html.contains("<h2>Provenance</h2>"));
 
         let md = fs::read_to_string(out_dir.join("report.md")).unwrap();
         assert!(md.contains(DISCLAIMER));
+        assert!(md.contains("## dataslice join-check"));
+        assert!(md.contains("## dataslice corr"));
         assert!(md.contains("\n## Provenance\n"));
 
         let _ = fs::remove_dir_all(&base);
@@ -286,6 +377,7 @@ mod tests {
         let out_dir = base.join("dossier");
         dataslice_core::gen::generate_sample_datasets(&fixtures_dir, 50, 7).unwrap();
         let v1 = fixtures_dir.join("trades_v1.parquet");
+        let cp = fixtures_dir.join("counterparties.parquet");
         let rules = base.join("hostile_rules.json");
         fs::write(
             &rules,
@@ -307,10 +399,66 @@ mod tests {
             out_dir: &out_dir,
             baseline: None,
             key: Some("trade_id"),
+            lookup: None,
+            on: None,
+            corr: false,
+            corr_method: CorrMethod::Pearson,
             date_col: None,
             streaming: false,
         })
         .is_err());
+
+        // --lookup without --on must fail
+        assert!(run_evidence(&EvidenceArgs {
+            file: &v1,
+            rules: &rules,
+            out_dir: &out_dir,
+            baseline: None,
+            key: None,
+            lookup: Some(&cp),
+            on: None,
+            corr: false,
+            corr_method: CorrMethod::Pearson,
+            date_col: None,
+            streaming: false,
+        })
+        .is_err());
+
+        // --on without --lookup must fail
+        assert!(run_evidence(&EvidenceArgs {
+            file: &v1,
+            rules: &rules,
+            out_dir: &out_dir,
+            baseline: None,
+            key: None,
+            lookup: None,
+            on: Some("counterparty_id"),
+            corr: false,
+            corr_method: CorrMethod::Pearson,
+            date_col: None,
+            streaming: false,
+        })
+        .is_err());
+
+        // --on "" / whitespace must fail without creating out_dir
+        let empty_on_dir = base.join("should_not_exist");
+        for bad_on in ["", "   "] {
+            assert!(run_evidence(&EvidenceArgs {
+                file: &v1,
+                rules: &rules,
+                out_dir: &empty_on_dir,
+                baseline: None,
+                key: None,
+                lookup: Some(&cp),
+                on: Some(bad_on),
+                corr: false,
+                corr_method: CorrMethod::Pearson,
+                date_col: None,
+                streaming: false,
+            })
+            .is_err());
+        }
+        assert!(!empty_on_dir.exists());
 
         // --out "" must fail
         assert!(run_evidence(&EvidenceArgs {
@@ -319,6 +467,10 @@ mod tests {
             out_dir: Path::new(""),
             baseline: None,
             key: None,
+            lookup: None,
+            on: None,
+            corr: false,
+            corr_method: CorrMethod::Pearson,
             date_col: None,
             streaming: false,
         })
@@ -331,26 +483,37 @@ mod tests {
             out_dir: &v1,
             baseline: None,
             key: None,
+            lookup: None,
+            on: None,
+            corr: false,
+            corr_method: CorrMethod::Pearson,
             date_col: None,
             streaming: false,
         })
         .is_err());
 
-        // Normal run without baseline
-        run_evidence(&EvidenceArgs {
+        // Normal run without baseline/lookup/corr
+        let no_lookup_outcome = run_evidence(&EvidenceArgs {
             file: &v1,
             rules: &rules,
             out_dir: &out_dir,
             baseline: None,
             key: None,
+            lookup: None,
+            on: None,
+            corr: false,
+            corr_method: CorrMethod::Pearson,
             date_col: None,
             streaming: false,
         })
         .unwrap();
+        assert!(no_lookup_outcome.join_fanout.is_none());
 
         let report_json: serde_json::Value =
             serde_json::from_slice(&fs::read(out_dir.join("report.json")).unwrap()).unwrap();
         assert!(report_json.get("diff").is_none());
+        assert!(report_json.get("join_check").is_none());
+        assert!(report_json.get("corr").is_none());
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(out_dir.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(manifest["inputs"].as_array().unwrap().len(), 2);
@@ -363,6 +526,8 @@ mod tests {
         let md = fs::read_to_string(out_dir.join("report.md")).unwrap();
         assert!(md.contains("\n## Provenance\n"));
         assert!(!md.contains("dataslice diff"));
+        assert!(!md.contains("dataslice join-check"));
+        assert!(!md.contains("dataslice corr"));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -386,6 +551,10 @@ mod tests {
             out_dir: &out_dir,
             baseline: None,
             key: None,
+            lookup: None,
+            on: None,
+            corr: false,
+            corr_method: CorrMethod::Pearson,
             date_col: None,
             streaming: false,
         });

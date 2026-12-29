@@ -363,6 +363,11 @@ pub(crate) fn diff_body_html(report: &DiffReport) -> String {
 }
 
 pub fn join_html(report: &JoinCheckReport) -> String {
+    let b = join_body_html(report);
+    wrap_page("dataslice join-check", &b)
+}
+
+pub(crate) fn join_body_html(report: &JoinCheckReport) -> String {
     let mut b = format!(
         "<h1>dataslice join-check: <code>{}</code> &bowtie; <code>{}</code></h1><div class=\"meta\">on=<code>{}</code> &middot; match rate: {:.1}% &middot; orphans: {} &middot; est. rows: {} ({:+} | {:+.1}%)</div>",
         esc(&report.left_path),
@@ -413,10 +418,15 @@ pub fn join_html(report: &JoinCheckReport) -> String {
         }
         b.push_str("</ul>");
     }
-    wrap_page("dataslice join-check", &b)
+    b
 }
 
 pub fn corr_html(report: &CorrReport) -> String {
+    let b = corr_body_html(report);
+    wrap_page("dataslice corr", &b)
+}
+
+pub(crate) fn corr_body_html(report: &CorrReport) -> String {
     let label = match report.method {
         CorrMethod::Pearson => "Pearson r",
         CorrMethod::Spearman => "Spearman &rho;",
@@ -428,6 +438,10 @@ pub fn corr_html(report: &CorrReport) -> String {
         report.rows,
         report.columns.len()
     );
+    if report.top_pairs.is_empty() {
+        b.push_str("<p>No correlated numeric column pairs.</p>");
+        return b;
+    }
     b.push_str(&format!(
         "<table><thead><tr><th>Column A</th><th>Column B</th><th class=\"num\">{label}</th><th class=\"num\">n</th></tr></thead><tbody>"
     ));
@@ -441,7 +455,7 @@ pub fn corr_html(report: &CorrReport) -> String {
         ));
     }
     b.push_str("</tbody></table>");
-    wrap_page("dataslice corr", &b)
+    b
 }
 
 pub fn provenance_html_fragment(prov: &Provenance) -> String {
