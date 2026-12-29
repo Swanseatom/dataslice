@@ -139,6 +139,11 @@ fn write_stdout_ignore_broken_pipe(bytes: &[u8]) -> Result<()> {
     }
 }
 
+fn parse_as_of_arg(s: &str) -> std::result::Result<i32, String> {
+    dataslice_core::arrow_ext::parse_iso_date(s)
+        .ok_or_else(|| format!("invalid --as-of date '{s}'; expected YYYY-MM-DD"))
+}
+
 fn should_fail_check(
     report: &dataslice_core::check::CheckReport,
     fail_on_severity: Option<SeverityArg>,
@@ -377,6 +382,10 @@ enum Commands {
         #[arg(long)]
         rules: PathBuf,
 
+        /// Reference date (YYYY-MM-DD) for max_age_days timeliness checks (defaults to UTC today)
+        #[arg(long, value_parser = parse_as_of_arg)]
+        as_of: Option<i32>,
+
         /// Minimum failed-rule severity that causes a non-zero exit code (default: fail on any)
         #[arg(long, value_enum)]
         fail_on_severity: Option<SeverityArg>,
@@ -445,6 +454,10 @@ enum Commands {
         /// Auto-enable streaming mode when estimated numeric memory reaches this many MiB (0 disables)
         #[arg(long, default_value_t = DEFAULT_STREAMING_THRESHOLD_MB)]
         streaming_threshold_mb: u64,
+
+        /// Reference date (YYYY-MM-DD) for max_age_days timeliness checks (defaults to UTC today)
+        #[arg(long, value_parser = parse_as_of_arg)]
+        as_of: Option<i32>,
 
         /// Minimum failed-rule severity that causes a non-zero exit code (default: fail on any)
         #[arg(long, value_enum)]
@@ -634,6 +647,7 @@ fn main() -> Result<()> {
         Commands::Check {
             file,
             rules,
+            as_of,
             fail_on_severity,
             format,
             json,
@@ -641,7 +655,11 @@ fn main() -> Result<()> {
         } => {
             let snap = begin_snapshot(&prov, &[("input", &file), ("rules", &rules)])?;
             let ruleset = dataslice_core::check::load_rules(&rules)?;
-            let report = dataslice_core::check::check_file(&file, &ruleset)?;
+            let report = dataslice_core::check::check_file_with_options(
+                &file,
+                &ruleset,
+                &dataslice_core::check::CheckOptions { as_of },
+            )?;
             let provenance = finish_provenance(&prov, "check", snap)?;
             emit_report(
                 format.resolve(json),
@@ -669,6 +687,7 @@ fn main() -> Result<()> {
             date_col,
             streaming,
             streaming_threshold_mb,
+            as_of,
             fail_on_severity,
         } => {
             let use_streaming = should_stream(&file, streaming, streaming_threshold_mb);
@@ -684,6 +703,7 @@ fn main() -> Result<()> {
                 corr_method: corr_method.into(),
                 date_col: date_col.as_deref(),
                 streaming: use_streaming,
+                as_of,
             })?;
             let out_disp = fmt::sanitize_term(&out.display().to_string());
             let summary = format!(
@@ -952,5 +972,29 @@ mod tests {
             "spearman",
         ])
         .is_ok());
+
+        // --as-of validation on both check and evidence
+        for sub in [
+            vec!["dataslice", "check", "data.parquet", "--rules", "r.json"],
+            vec![
+                "dataslice",
+                "evidence",
+                "data.parquet",
+                "--rules",
+                "r.json",
+                "--out",
+                "d",
+            ],
+        ] {
+            let mut ok = sub.clone();
+            ok.extend(["--as-of", "2025-01-18"]);
+            assert!(Cli::try_parse_from(ok).is_ok());
+
+            for bad_date in ["2025-02-29", "-123-01-01", "not-a-date"] {
+                let mut bad_owned: Vec<String> = sub.iter().map(|s| (*s).to_string()).collect();
+                bad_owned.push(format!("--as-of={bad_date}"));
+                assert!(Cli::try_parse_from(bad_owned).is_err());
+            }
+        }
     }
 }

@@ -52,6 +52,7 @@ pub struct EvidenceArgs<'a> {
     pub corr_method: CorrMethod,
     pub date_col: Option<&'a str>,
     pub streaming: bool,
+    pub as_of: Option<i32>,
 }
 
 pub struct EvidenceOutcome {
@@ -161,7 +162,11 @@ pub fn run_evidence(args: &EvidenceArgs<'_>) -> Result<EvidenceOutcome> {
     validate_out_dir_for_snapshot(args.out_dir, &DOSSIER_FILES, &snap)?;
 
     let ruleset = check::load_rules(args.rules)?;
-    let check_report = check::check_file(args.file, &ruleset)?;
+    let check_report = check::check_file_with_options(
+        args.file,
+        &ruleset,
+        &check::CheckOptions { as_of: args.as_of },
+    )?;
     let profile_report = profile::profile_file_with_options(
         args.file,
         &ProfileOptions {
@@ -300,6 +305,7 @@ mod tests {
             corr_method: CorrMethod::Spearman,
             date_col: Some("as_of_date"),
             streaming: true,
+            as_of: None,
         })
         .unwrap();
 
@@ -405,6 +411,7 @@ mod tests {
             corr_method: CorrMethod::Pearson,
             date_col: None,
             streaming: false,
+            as_of: None,
         })
         .is_err());
 
@@ -421,6 +428,7 @@ mod tests {
             corr_method: CorrMethod::Pearson,
             date_col: None,
             streaming: false,
+            as_of: None,
         })
         .is_err());
 
@@ -437,6 +445,7 @@ mod tests {
             corr_method: CorrMethod::Pearson,
             date_col: None,
             streaming: false,
+            as_of: None,
         })
         .is_err());
 
@@ -455,6 +464,7 @@ mod tests {
                 corr_method: CorrMethod::Pearson,
                 date_col: None,
                 streaming: false,
+                as_of: None,
             })
             .is_err());
         }
@@ -473,6 +483,7 @@ mod tests {
             corr_method: CorrMethod::Pearson,
             date_col: None,
             streaming: false,
+            as_of: None,
         })
         .is_err());
 
@@ -489,6 +500,7 @@ mod tests {
             corr_method: CorrMethod::Pearson,
             date_col: None,
             streaming: false,
+            as_of: None,
         })
         .is_err());
 
@@ -505,6 +517,7 @@ mod tests {
             corr_method: CorrMethod::Pearson,
             date_col: None,
             streaming: false,
+            as_of: None,
         })
         .unwrap();
         assert!(no_lookup_outcome.join_fanout.is_none());
@@ -557,6 +570,7 @@ mod tests {
             corr_method: CorrMethod::Pearson,
             date_col: None,
             streaming: false,
+            as_of: None,
         });
         assert!(err.is_err());
         assert_eq!(fs::read(out_dir.join("report.json")).unwrap(), sentinel);

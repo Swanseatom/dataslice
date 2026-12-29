@@ -822,6 +822,7 @@ dependencies = [
  "libc",
  "parquet",
  "rayon",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.11.3",

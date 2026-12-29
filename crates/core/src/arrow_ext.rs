@@ -26,6 +26,89 @@ pub fn is_numeric(dt: &DataType) -> bool {
     )
 }
 
+/// Returns `true` if `dt` is a `Date32`, `Date64`, or `Timestamp` type.
+pub fn is_temporal(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
+    )
+}
+
+/// Strictly parse an ISO `YYYY-MM-DD` date string into Unix epoch days (1970-01-01 = 0).
+/// Rejects malformed strings and invalid calendar dates such as `2025-02-30`.
+pub fn parse_iso_date(s: &str) -> Option<i32> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let m: u32 = s[5..7].parse().ok()?;
+    let d: u32 = s[8..10].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Inverse Howard Hinnant algorithm: days_from_civil
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj.rem_euclid(400) as u64;
+    let m_u64 = m as u64;
+    let d_u64 = d as u64;
+    let doy = (153 * (if m_u64 > 2 { m_u64 - 3 } else { m_u64 + 9 }) + 2) / 5 + d_u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    let day_i32 = i32::try_from(days).ok()?;
+    // Round-trip check rejects impossible calendar dates (e.g. 2025-02-29, 2025-04-31).
+    if format_epoch_days(day_i32) == s {
+        Some(day_i32)
+    } else {
+        None
+    }
+}
+
+/// Extract Unix epoch nanoseconds as `i128` from a `Date32`, `Date64`, or `Timestamp` row.
+/// Enables exact sub-day ordering across mixed temporal types without `i64` overflow.
+pub fn extract_epoch_nanos(array: &dyn Array, row: usize) -> Option<i128> {
+    if array.is_null(row) {
+        return None;
+    }
+    const NS_PER_DAY: i128 = SECS_PER_DAY as i128 * 1_000_000_000;
+    match array.data_type() {
+        DataType::Date32 => array
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .map(|a| a.value(row) as i128 * NS_PER_DAY),
+        DataType::Date64 => array
+            .as_any()
+            .downcast_ref::<Date64Array>()
+            .map(|a| a.value(row) as i128 * 1_000_000),
+        DataType::Timestamp(unit, _) => match unit {
+            TimeUnit::Second => array
+                .as_any()
+                .downcast_ref::<TimestampSecondArray>()
+                .map(|a| a.value(row) as i128 * 1_000_000_000),
+            TimeUnit::Millisecond => array
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .map(|a| a.value(row) as i128 * 1_000_000),
+            TimeUnit::Microsecond => array
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .map(|a| a.value(row) as i128 * 1_000),
+            TimeUnit::Nanosecond => array
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .map(|a| a.value(row) as i128),
+        },
+        _ => None,
+    }
+}
+
 /// Convert Unix epoch days (1970-01-01 = 0) to ISO `YYYY-MM-DD` using Howard Hinnant's algorithm.
 pub fn format_epoch_days(days: i32) -> String {
     let z = days as i64 + 719_468;
@@ -130,6 +213,14 @@ mod tests {
         assert!(!is_weekday(2)); // Saturday
         assert!(!is_weekday(3)); // Sunday
         assert!(is_weekday(4)); // Monday
+        assert_eq!(parse_iso_date("1970-01-01"), Some(0));
+        assert_eq!(parse_iso_date("2025-01-01"), Some(20_089));
+        assert_eq!(parse_iso_date("2024-02-29"), Some(19_782)); // leap year
+        assert_eq!(parse_iso_date("2025-02-29"), None);
+        assert_eq!(parse_iso_date("2025-04-31"), None);
+        assert_eq!(parse_iso_date("2025-1-01"), None);
+        assert_eq!(parse_iso_date("-123-01-01"), None);
+        assert_eq!(parse_iso_date("-005-01-01"), None);
     }
 
     #[test]
