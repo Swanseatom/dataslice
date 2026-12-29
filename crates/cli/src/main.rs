@@ -37,6 +37,25 @@ impl OutputFormat {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum SeverityArg {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl SeverityArg {
+    fn into_core(self) -> dataslice_core::check::Severity {
+        match self {
+            SeverityArg::Low => dataslice_core::check::Severity::Low,
+            SeverityArg::Medium => dataslice_core::check::Severity::Medium,
+            SeverityArg::High => dataslice_core::check::Severity::High,
+            SeverityArg::Critical => dataslice_core::check::Severity::Critical,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum CorrMethodArg {
     Pearson,
     Spearman,
@@ -116,6 +135,16 @@ fn write_stdout_ignore_broken_pipe(bytes: &[u8]) -> Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         Err(e) => Err(e.into()),
+    }
+}
+
+fn should_fail_check(
+    report: &dataslice_core::check::CheckReport,
+    fail_on_severity: Option<SeverityArg>,
+) -> bool {
+    match fail_on_severity {
+        Some(sev) => report.has_failure_at_or_above(sev.into_core()),
+        None => !report.all_passed,
     }
 }
 
@@ -347,6 +376,10 @@ enum Commands {
         #[arg(long)]
         rules: PathBuf,
 
+        /// Minimum failed-rule severity that causes a non-zero exit code (default: fail on any)
+        #[arg(long, value_enum)]
+        fail_on_severity: Option<SeverityArg>,
+
         /// Output format (table, json, md, or html)
         #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
         format: OutputFormat,
@@ -542,6 +575,7 @@ fn main() -> Result<()> {
         Commands::Check {
             file,
             rules,
+            fail_on_severity,
             format,
             json,
             prov,
@@ -558,7 +592,7 @@ fn main() -> Result<()> {
                 html::check_html,
                 render::print_check,
             )?;
-            if !report.all_passed {
+            if should_fail_check(&report, fail_on_severity) {
                 std::process::exit(1);
             }
         }
@@ -612,5 +646,86 @@ mod tests {
         let a_pos = out.find("\"a_second\"").unwrap();
         let p_pos = out.find("\"provenance\"").unwrap();
         assert!(z_pos < a_pos && a_pos < p_pos);
+    }
+
+    #[test]
+    fn parses_fail_on_severity_flag_and_rejects_invalid() {
+        use dataslice_core::check::Severity;
+        for (raw, expected) in [
+            ("low", Severity::Low),
+            ("medium", Severity::Medium),
+            ("high", Severity::High),
+            ("critical", Severity::Critical),
+        ] {
+            let cli = Cli::try_parse_from([
+                "dataslice",
+                "check",
+                "data.parquet",
+                "--rules",
+                "rules.json",
+                "--fail-on-severity",
+                raw,
+            ])
+            .unwrap();
+            match cli.command {
+                Commands::Check {
+                    fail_on_severity, ..
+                } => {
+                    assert_eq!(fail_on_severity.unwrap().into_core(), expected);
+                }
+                _ => panic!("expected Check command"),
+            }
+        }
+        assert!(Cli::try_parse_from([
+            "dataslice",
+            "check",
+            "data.parquet",
+            "--rules",
+            "rules.json",
+            "--fail-on-severity",
+            "blocker",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn should_fail_check_gates_by_severity() {
+        use dataslice_core::check::{CheckReport, DqDimension, RuleResult, Severity};
+        let report = CheckReport {
+            path: "data.parquet".to_string(),
+            ruleset_name: None,
+            ruleset_version: None,
+            ruleset_description: None,
+            rows: 10,
+            passed_count: 1,
+            failed_count: 1,
+            all_passed: false,
+            dimensions: vec![],
+            results: vec![
+                RuleResult {
+                    column: "id".to_string(),
+                    check: "unique".to_string(),
+                    dimension: DqDimension::Uniqueness,
+                    severity: Severity::Critical,
+                    rationale: None,
+                    passed: true,
+                    detail: "ok".to_string(),
+                },
+                RuleResult {
+                    column: "note".to_string(),
+                    check: "max_null_pct <= 5.0%".to_string(),
+                    dimension: DqDimension::Completeness,
+                    severity: Severity::Medium,
+                    rationale: None,
+                    passed: false,
+                    detail: "10%".to_string(),
+                },
+            ],
+        };
+        assert!(should_fail_check(&report, None));
+        assert!(should_fail_check(&report, Some(SeverityArg::Low)));
+        assert!(should_fail_check(&report, Some(SeverityArg::Medium)));
+        assert!(!should_fail_check(&report, Some(SeverityArg::High)));
+        assert!(!should_fail_check(&report, Some(SeverityArg::Critical)));
     }
 }

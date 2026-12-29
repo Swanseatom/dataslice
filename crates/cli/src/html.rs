@@ -1,4 +1,4 @@
-use crate::fmt::fmt_num;
+use crate::fmt::{fmt_num, fmt_version, non_empty};
 use dataslice_core::check::CheckReport;
 use dataslice_core::corr::{CorrMethod, CorrReport};
 use dataslice_core::diff::DiffReport;
@@ -476,7 +476,59 @@ pub fn check_html(report: &CheckReport) -> String {
         report.passed_count,
         report.failed_count
     );
-    b.push_str("<table><thead><tr><th>Status</th><th>Column</th><th>Rule</th><th>Detail</th></tr></thead><tbody>");
+    let mut meta = String::new();
+    match (
+        non_empty(&report.ruleset_name),
+        non_empty(&report.ruleset_version),
+    ) {
+        (Some(name), Some(ver)) => {
+            meta.push_str(&format!(
+                "<strong>{}</strong> v{}",
+                esc(name),
+                esc(fmt_version(ver))
+            ));
+        }
+        (Some(name), None) => meta.push_str(&format!("<strong>{}</strong>", esc(name))),
+        (None, Some(ver)) => meta.push_str(&format!("v{}", esc(fmt_version(ver)))),
+        (None, None) => {}
+    }
+    if let Some(desc) = non_empty(&report.ruleset_description) {
+        if !meta.is_empty() {
+            meta.push_str(" &mdash; ");
+        }
+        meta.push_str(&esc(desc));
+    }
+    if !meta.is_empty() {
+        b.push_str(&format!("<div class=\"meta\">{meta}</div>"));
+    }
+
+    if !report.dimensions.is_empty() {
+        b.push_str("<h2>DQ Dimension Summary</h2><table><thead><tr><th>Dimension</th><th>Status</th><th class=\"num\">Passed</th><th class=\"num\">Failed</th></tr></thead><tbody>");
+        for d in &report.dimensions {
+            let badge = if d.failed == 0 {
+                "<span class=\"badge pass\">PASS</span>"
+            } else {
+                "<span class=\"badge fail\">FAIL</span>"
+            };
+            b.push_str(&format!(
+                "<tr><td>{}</td><td>{badge}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                d.dimension.as_str(),
+                d.passed,
+                d.failed
+            ));
+        }
+        b.push_str("</tbody></table>");
+    }
+
+    let has_rationale = report
+        .results
+        .iter()
+        .any(|r| non_empty(&r.rationale).is_some());
+    b.push_str("<h2>Rule Results</h2><table><thead><tr><th>Status</th><th>Severity</th><th>Dimension</th><th>Column</th><th>Rule</th><th>Detail</th>");
+    if has_rationale {
+        b.push_str("<th>Rationale</th>");
+    }
+    b.push_str("</tr></thead><tbody>");
     for r in &report.results {
         let badge = if r.passed {
             "<span class=\"badge pass\">PASS</span>"
@@ -484,12 +536,108 @@ pub fn check_html(report: &CheckReport) -> String {
             "<span class=\"badge fail\">FAIL</span>"
         };
         b.push_str(&format!(
-            "<tr><td>{badge}</td><td><code>{}</code></td><td><code>{}</code></td><td>{}</td></tr>",
+            "<tr><td>{badge}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td>{}</td>",
+            r.severity.as_str(),
+            r.dimension.as_str(),
             esc(&r.column),
             esc(&r.check),
             esc(&r.detail)
         ));
+        if has_rationale {
+            b.push_str(&format!(
+                "<td>{}</td>",
+                esc(non_empty(&r.rationale).unwrap_or(""))
+            ));
+        }
+        b.push_str("</tr>");
     }
     b.push_str("</tbody></table>");
     wrap_page("dataslice check", &b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dataslice_core::check::{DimensionSummary, DqDimension, RuleResult, Severity};
+
+    fn sample_report(
+        name: Option<&str>,
+        version: Option<&str>,
+        desc: Option<&str>,
+        rationale: Option<&str>,
+    ) -> CheckReport {
+        CheckReport {
+            path: "data.parquet".to_string(),
+            ruleset_name: name.map(str::to_string),
+            ruleset_version: version.map(str::to_string),
+            ruleset_description: desc.map(str::to_string),
+            rows: 10,
+            passed_count: 1,
+            failed_count: 0,
+            all_passed: true,
+            dimensions: vec![
+                DimensionSummary {
+                    dimension: DqDimension::Uniqueness,
+                    passed: 1,
+                    failed: 0,
+                    status: "PASS".to_string(),
+                },
+                DimensionSummary {
+                    dimension: DqDimension::Validity,
+                    passed: 0,
+                    failed: 1,
+                    status: "FAIL".to_string(),
+                },
+            ],
+            results: vec![
+                RuleResult {
+                    column: "id".to_string(),
+                    check: "unique".to_string(),
+                    dimension: DqDimension::Uniqueness,
+                    severity: Severity::Critical,
+                    rationale: rationale.map(str::to_string),
+                    passed: true,
+                    detail: "all unique".to_string(),
+                },
+                RuleResult {
+                    column: "lgd".to_string(),
+                    check: "max <= 1".to_string(),
+                    dimension: DqDimension::Validity,
+                    severity: Severity::High,
+                    rationale: None,
+                    passed: false,
+                    detail: "actual max 1.2".to_string(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn check_html_escapes_and_handles_partial_or_blank_metadata() {
+        let hostile = sample_report(
+            Some("A & B"),
+            Some("v1.0<script>"),
+            Some("\"quoted\" 'desc'"),
+            Some("<b>why</b>"),
+        );
+        let html = check_html(&hostile);
+        assert!(html.contains("<strong>A &amp; B</strong> v1.0&lt;script&gt;"));
+        assert!(!html.contains("vv1.0"));
+        assert!(html.contains("&quot;quoted&quot; &#39;desc&#39;"));
+        assert!(html.contains("<td>&lt;b&gt;why&lt;/b&gt;</td>"));
+        assert!(html.contains("<th class=\"num\">Passed</th>"));
+        assert!(html.contains("<span class=\"badge pass\">PASS</span>"));
+        assert!(html.contains("<span class=\"badge fail\">FAIL</span>"));
+
+        let ver_only = sample_report(None, Some("1.0"), None, Some("  "));
+        let h_ver = check_html(&ver_only);
+        assert!(h_ver.contains("<div class=\"meta\">v1.0</div>"));
+        assert!(!h_ver.contains("<th>Rationale</th>"));
+
+        let blank = sample_report(Some(""), Some(" "), Some(""), Some(""));
+        let h_blank = check_html(&blank);
+        assert!(!h_blank.contains("<strong></strong>"));
+        assert!(!h_blank.contains("&mdash;"));
+        assert!(!h_blank.contains("<th>Rationale</th>"));
+    }
 }

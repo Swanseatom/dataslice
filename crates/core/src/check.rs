@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -14,6 +14,55 @@ use serde::{Deserialize, Serialize};
 use crate::io::open_batches_projected;
 use crate::{Error, Result};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DqDimension {
+    Completeness,
+    Validity,
+    Accuracy,
+    Consistency,
+    Uniqueness,
+    Timeliness,
+    Stability,
+}
+
+impl DqDimension {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DqDimension::Completeness => "completeness",
+            DqDimension::Validity => "validity",
+            DqDimension::Accuracy => "accuracy",
+            DqDimension::Consistency => "consistency",
+            DqDimension::Uniqueness => "uniqueness",
+            DqDimension::Timeliness => "timeliness",
+            DqDimension::Stability => "stability",
+        }
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Low,
+    Medium,
+    #[default]
+    High,
+    Critical,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Low => "low",
+            Severity::Medium => "medium",
+            Severity::High => "high",
+            Severity::Critical => "critical",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ColumnRule {
@@ -28,18 +77,42 @@ pub struct ColumnRule {
     pub allowed_values: Option<Vec<String>>,
     #[serde(default)]
     pub unique: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension: Option<DqDimension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<Severity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleSet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub rules: Vec<ColumnRule>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DimensionSummary {
+    pub dimension: DqDimension,
+    pub passed: usize,
+    pub failed: usize,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RuleResult {
     pub column: String,
     pub check: String,
+    pub dimension: DqDimension,
+    pub severity: Severity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
     pub passed: bool,
     pub detail: String,
 }
@@ -47,11 +120,27 @@ pub struct RuleResult {
 #[derive(Debug, Clone, Serialize)]
 pub struct CheckReport {
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ruleset_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ruleset_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ruleset_description: Option<String>,
     pub rows: usize,
     pub passed_count: usize,
     pub failed_count: usize,
     pub all_passed: bool,
+    pub dimensions: Vec<DimensionSummary>,
     pub results: Vec<RuleResult>,
+}
+
+impl CheckReport {
+    /// Returns true if any failed check has severity `>= min_severity`.
+    pub fn has_failure_at_or_above(&self, min_severity: Severity) -> bool {
+        self.results
+            .iter()
+            .any(|r| !r.passed && r.severity >= min_severity)
+    }
 }
 
 pub fn validate_rules(ruleset: &RuleSet) -> Result<()> {
@@ -185,6 +274,13 @@ struct ColState {
     format_error: Option<String>,
 }
 
+fn non_empty_trimmed(opt: &Option<String>) -> Option<String> {
+    opt.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 pub fn check_file(path: &Path, ruleset: &RuleSet) -> Result<CheckReport> {
     validate_rules(ruleset)?;
 
@@ -288,6 +384,9 @@ pub fn check_file(path: &Path, ruleset: &RuleSet) -> Result<CheckReport> {
 
     let mut results = Vec::new();
     for (rule, st) in ruleset.rules.iter().zip(states) {
+        let severity = rule.severity.unwrap_or_default();
+        let rationale = non_empty_trimmed(&rule.rationale);
+
         if let Some(max_null_pct) = rule.max_null_pct {
             let actual = if total_rows > 0 {
                 (st.nulls as f64 / total_rows as f64) * 100.0
@@ -298,6 +397,9 @@ pub fn check_file(path: &Path, ruleset: &RuleSet) -> Result<CheckReport> {
             results.push(RuleResult {
                 column: rule.column.clone(),
                 check: format!("max_null_pct <= {max_null_pct:.1}%"),
+                dimension: rule.dimension.unwrap_or(DqDimension::Completeness),
+                severity,
+                rationale: rationale.clone(),
                 passed,
                 detail: format!("actual {actual:.2}% ({} nulls)", st.nulls),
             });
@@ -323,6 +425,9 @@ pub fn check_file(path: &Path, ruleset: &RuleSet) -> Result<CheckReport> {
             results.push(RuleResult {
                 column: rule.column.clone(),
                 check: format!("min >= {min_bound}"),
+                dimension: rule.dimension.unwrap_or(DqDimension::Validity),
+                severity,
+                rationale: rationale.clone(),
                 passed,
                 detail,
             });
@@ -348,6 +453,9 @@ pub fn check_file(path: &Path, ruleset: &RuleSet) -> Result<CheckReport> {
             results.push(RuleResult {
                 column: rule.column.clone(),
                 check: format!("max <= {max_bound}"),
+                dimension: rule.dimension.unwrap_or(DqDimension::Validity),
+                severity,
+                rationale: rationale.clone(),
                 passed,
                 detail,
             });
@@ -377,6 +485,9 @@ pub fn check_file(path: &Path, ruleset: &RuleSet) -> Result<CheckReport> {
             results.push(RuleResult {
                 column: rule.column.clone(),
                 check: "allowed_values".to_string(),
+                dimension: rule.dimension.unwrap_or(DqDimension::Validity),
+                severity,
+                rationale: rationale.clone(),
                 passed,
                 detail,
             });
@@ -393,21 +504,51 @@ pub fn check_file(path: &Path, ruleset: &RuleSet) -> Result<CheckReport> {
             results.push(RuleResult {
                 column: rule.column.clone(),
                 check: "unique".to_string(),
+                dimension: rule.dimension.unwrap_or(DqDimension::Uniqueness),
+                severity,
+                rationale: rationale.clone(),
                 passed,
                 detail,
             });
         }
     }
 
+    let mut dim_counts: BTreeMap<DqDimension, (usize, usize)> = BTreeMap::new();
+    for r in &results {
+        let entry = dim_counts.entry(r.dimension).or_insert((0, 0));
+        if r.passed {
+            entry.0 += 1;
+        } else {
+            entry.1 += 1;
+        }
+    }
+    let dimensions = dim_counts
+        .into_iter()
+        .map(|(dimension, (passed, failed))| DimensionSummary {
+            dimension,
+            passed,
+            failed,
+            status: if failed == 0 {
+                "PASS".to_string()
+            } else {
+                "FAIL".to_string()
+            },
+        })
+        .collect();
+
     let passed_count = results.iter().filter(|r| r.passed).count();
     let failed_count = results.len() - passed_count;
 
     Ok(CheckReport {
         path: path.display().to_string(),
+        ruleset_name: non_empty_trimmed(&ruleset.name),
+        ruleset_version: non_empty_trimmed(&ruleset.version),
+        ruleset_description: non_empty_trimmed(&ruleset.description),
         rows: total_rows,
         passed_count,
         failed_count,
         all_passed: failed_count == 0,
+        dimensions,
         results,
     })
 }
@@ -443,6 +584,9 @@ mod tests {
         writer.close().unwrap();
 
         let rules = RuleSet {
+            name: None,
+            version: None,
+            description: None,
             rules: vec![
                 ColumnRule {
                     column: "id".to_string(),
@@ -451,6 +595,9 @@ mod tests {
                     max: None,
                     allowed_values: None,
                     unique: Some(true),
+                    dimension: None,
+                    severity: None,
+                    rationale: None,
                 },
                 ColumnRule {
                     column: "ccy".to_string(),
@@ -459,6 +606,9 @@ mod tests {
                     max: None,
                     allowed_values: Some(vec!["USD".to_string(), "EUR".to_string()]),
                     unique: None,
+                    dimension: None,
+                    severity: None,
+                    rationale: None,
                 },
                 ColumnRule {
                     column: "lgd".to_string(),
@@ -467,6 +617,9 @@ mod tests {
                     max: Some(1.0),
                     allowed_values: None,
                     unique: None,
+                    dimension: None,
+                    severity: None,
+                    rationale: None,
                 },
             ],
         };
@@ -509,6 +662,9 @@ mod tests {
         writer.close().unwrap();
 
         let rules = RuleSet {
+            name: None,
+            version: None,
+            description: None,
             rules: vec![
                 ColumnRule {
                     column: "x".to_string(),
@@ -517,6 +673,9 @@ mod tests {
                     max: Some(1.0),
                     allowed_values: None,
                     unique: None,
+                    dimension: None,
+                    severity: None,
+                    rationale: None,
                 },
                 ColumnRule {
                     column: "dirty".to_string(),
@@ -525,6 +684,9 @@ mod tests {
                     max: None,
                     allowed_values: None,
                     unique: None,
+                    dimension: None,
+                    severity: None,
+                    rationale: None,
                 },
                 ColumnRule {
                     column: "cat".to_string(),
@@ -533,6 +695,9 @@ mod tests {
                     max: None,
                     allowed_values: Some(vec!["USD".to_string(), "EUR".to_string()]),
                     unique: None,
+                    dimension: None,
+                    severity: None,
+                    rationale: None,
                 },
             ],
         };
@@ -549,5 +714,162 @@ mod tests {
         let bad = r#"{"rules":[{"column":"a","max_nulls_pct":1.0}]}"#;
         let parsed: std::result::Result<RuleSet, _> = serde_json::from_str(bad);
         assert!(parsed.is_err());
+
+        let bad_dim = r#"{"rules":[{"column":"a","unique":true,"dimension":"bogus"}]}"#;
+        assert!(serde_json::from_str::<RuleSet>(bad_dim).is_err());
+
+        let bad_sev = r#"{"rules":[{"column":"a","unique":true,"severity":"blocker"}]}"#;
+        assert!(serde_json::from_str::<RuleSet>(bad_sev).is_err());
+
+        let bad_top = r#"{"title":"x","rules":[{"column":"a","unique":true}]}"#;
+        assert!(serde_json::from_str::<RuleSet>(bad_top).is_err());
+    }
+
+    #[test]
+    fn tracks_metadata_dimension_rollups_and_severity_gating() {
+        let path = std::env::temp_dir().join("dataslice_test_check_dims.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("trade_id", DataType::Utf8, false),
+            Field::new("lgd", DataType::Float64, true),
+            Field::new("note", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["T1", "T2", "T3"])),
+                Arc::new(Float64Array::from(vec![Some(0.2), Some(1.4), Some(0.5)])),
+                Arc::new(StringArray::from(vec![Some("ok"), None, None])),
+            ],
+        )
+        .unwrap();
+        let file = File::create(&path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let json = r#"{
+            "name": "Credit Controls",
+            "version": "1.0",
+            "description": "Sample DQ ruleset",
+            "rules": [
+                {
+                    "column": "trade_id",
+                    "unique": true,
+                    "dimension": "uniqueness",
+                    "severity": "critical",
+                    "rationale": "Primary trade identifier must not duplicate"
+                },
+                {
+                    "column": "lgd",
+                    "min": 0.0,
+                    "max": 1.0,
+                    "dimension": "accuracy",
+                    "severity": "high",
+                    "rationale": "LGD must lie in [0, 1]"
+                },
+                {
+                    "column": "note",
+                    "max_null_pct": 10.0,
+                    "severity": "low"
+                }
+            ]
+        }"#;
+        let rules: RuleSet = serde_json::from_str(json).unwrap();
+        let report = check_file(&path, &rules).unwrap();
+
+        assert_eq!(report.ruleset_name.as_deref(), Some("Credit Controls"));
+        assert_eq!(report.ruleset_version.as_deref(), Some("1.0"));
+        assert_eq!(
+            report.ruleset_description.as_deref(),
+            Some("Sample DQ ruleset")
+        );
+        assert_eq!(report.passed_count, 2); // trade_id unique, lgd min
+        assert_eq!(report.failed_count, 2); // lgd max (high), note max_null_pct (low)
+        assert!(!report.all_passed);
+
+        assert!(report.has_failure_at_or_above(Severity::Low));
+        assert!(report.has_failure_at_or_above(Severity::Medium));
+        assert!(report.has_failure_at_or_above(Severity::High));
+        assert!(!report.has_failure_at_or_above(Severity::Critical));
+
+        let by_dim = |d: DqDimension| {
+            report
+                .dimensions
+                .iter()
+                .find(|s| s.dimension == d)
+                .expect("dimension present")
+        };
+        let comp = by_dim(DqDimension::Completeness);
+        assert_eq!(
+            (comp.passed, comp.failed, comp.status.as_str()),
+            (0, 1, "FAIL")
+        );
+        let acc = by_dim(DqDimension::Accuracy);
+        assert_eq!(
+            (acc.passed, acc.failed, acc.status.as_str()),
+            (1, 1, "FAIL")
+        );
+        let uniq = by_dim(DqDimension::Uniqueness);
+        assert_eq!(
+            (uniq.passed, uniq.failed, uniq.status.as_str()),
+            (1, 0, "PASS")
+        );
+
+        // Minimal legacy ruleset without metadata still parses and defaults severity to high
+        let legacy: RuleSet =
+            serde_json::from_str(r#"{"rules":[{"column":"trade_id","unique":true}]}"#).unwrap();
+        let legacy_report = check_file(&path, &legacy).unwrap();
+        assert_eq!(legacy_report.results[0].dimension, DqDimension::Uniqueness);
+        assert_eq!(legacy_report.results[0].severity, Severity::High);
+        assert!(legacy_report.ruleset_name.is_none());
+
+        // Blank/whitespace metadata & rationale normalize to None and are omitted from JSON
+        let blank: RuleSet = serde_json::from_str(
+            r#"{
+                "name": "   ",
+                "version": "",
+                "description": "\t",
+                "rules": [{"column":"trade_id","unique":true,"rationale":"  "}]
+            }"#,
+        )
+        .unwrap();
+        let blank_report = check_file(&path, &blank).unwrap();
+        let val = serde_json::to_value(&blank_report).unwrap();
+        assert!(val.get("ruleset_name").is_none());
+        assert!(val.get("ruleset_version").is_none());
+        assert!(val.get("ruleset_description").is_none());
+        assert!(val["results"][0].get("rationale").is_none());
+
+        // Dimension summary ordering is deterministic (enum declaration order)
+        let dims: Vec<&str> = report
+            .dimensions
+            .iter()
+            .map(|d| d.dimension.as_str())
+            .collect();
+        assert_eq!(dims, vec!["completeness", "accuracy", "uniqueness"]);
+
+        // Default Validity inference for min/max/allowed_values + duplicate column rules + remaining variants
+        let multi: RuleSet = serde_json::from_str(
+            r#"{
+                "rules": [
+                    {"column": "lgd", "min": 0.0, "max": 2.0},
+                    {"column": "lgd", "max_null_pct": 0.0, "dimension": "timeliness", "severity": "medium"},
+                    {"column": "note", "allowed_values": ["ok"]},
+                    {"column": "trade_id", "unique": true, "dimension": "consistency"},
+                    {"column": "note", "max_null_pct": 100.0, "dimension": "stability"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let multi_report = check_file(&path, &multi).unwrap();
+        assert_eq!(multi_report.results[0].dimension, DqDimension::Validity);
+        assert_eq!(multi_report.results[1].dimension, DqDimension::Validity);
+        assert_eq!(multi_report.results[2].dimension, DqDimension::Timeliness);
+        assert_eq!(multi_report.results[2].severity, Severity::Medium);
+        assert_eq!(multi_report.results[3].dimension, DqDimension::Validity);
+        assert_eq!(multi_report.results[4].dimension, DqDimension::Consistency);
+        assert_eq!(multi_report.results[5].dimension, DqDimension::Stability);
+
+        let _ = std::fs::remove_file(&path);
     }
 }
