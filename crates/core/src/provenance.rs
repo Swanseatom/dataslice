@@ -95,8 +95,9 @@ fn to_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-/// Compute the lowercase hex SHA-256 digest and byte length of a file using constant memory.
-pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
+/// Compute the lowercase hex SHA-256 digest and byte length of a file using constant memory,
+/// returning the opened file's post-read identity metadata for TOCTOU verification.
+fn sha256_file_checked(path: &Path) -> Result<(String, u64, InputSnapshot)> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; HASH_BUF_SIZE];
@@ -114,8 +115,29 @@ pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
         }
     }
 
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    let dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    let after = InputSnapshot {
+        role: String::new(),
+        path: path.to_path_buf(),
+        size_bytes: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        dev_ino,
+    };
+
     let digest = hasher.finalize();
-    Ok((to_hex_lower(digest.as_slice()), total_bytes))
+    Ok((to_hex_lower(digest.as_slice()), total_bytes, after))
+}
+
+/// Compute the lowercase hex SHA-256 digest and byte length of a file using constant memory.
+pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
+    let (hex, total_bytes, _) = sha256_file_checked(path)?;
+    Ok((hex, total_bytes))
 }
 
 fn detect_format(path: &Path) -> String {
@@ -190,8 +212,34 @@ pub fn finalize_provenance(command: &str, snapshot: &RunSnapshot) -> Result<Prov
             ))));
         }
 
-        let (sha256, size_bytes) = sha256_file(&inp.path)?;
-        if size_bytes != inp.size_bytes {
+        let (sha256, size_bytes, after_hash) = sha256_file_checked(&inp.path)?;
+        #[cfg(unix)]
+        let hash_inode_changed = after_hash.dev_ino != inp.dev_ino;
+        #[cfg(not(unix))]
+        let hash_inode_changed = false;
+
+        if hash_inode_changed
+            || size_bytes != inp.size_bytes
+            || after_hash.size_bytes != inp.size_bytes
+            || after_hash.modified != inp.modified
+        {
+            return Err(Error::Io(io::Error::other(format!(
+                "input file '{}' changed while hashing",
+                inp.path.display()
+            ))));
+        }
+
+        // Re-check path metadata after hashing to catch atomic rename/replacement during read.
+        let after_path = capture_input(&inp.role, &inp.path)?;
+        #[cfg(unix)]
+        let path_inode_changed = after_path.dev_ino != inp.dev_ino;
+        #[cfg(not(unix))]
+        let path_inode_changed = false;
+
+        if path_inode_changed
+            || after_path.size_bytes != inp.size_bytes
+            || after_path.modified != inp.modified
+        {
             return Err(Error::Io(io::Error::other(format!(
                 "input file '{}' changed while hashing",
                 inp.path.display()
@@ -216,20 +264,53 @@ pub fn finalize_provenance(command: &str, snapshot: &RunSnapshot) -> Result<Prov
     })
 }
 
-/// Write a `Provenance` manifest as pretty-printed JSON (with trailing newline).
-/// Refuses to overwrite any file listed in `provenance.inputs`.
-pub fn write_manifest(path: &Path, provenance: &Provenance) -> Result<()> {
-    if let Ok(target_canon) = fs::canonicalize(path) {
-        for inp in &provenance.inputs {
-            if let Ok(inp_canon) = fs::canonicalize(&inp.path) {
-                if target_canon == inp_canon {
-                    return Err(Error::InvalidRule(format!(
-                        "manifest output path '{}' must not overwrite input file '{}'",
-                        path.display(),
-                        inp.path
-                    )));
-                }
+fn same_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
             }
+        }
+    }
+    false
+}
+
+/// Write a `Provenance` manifest as pretty-printed JSON (with trailing newline).
+/// Refuses to overwrite any file listed in `provenance.inputs` (including hard-link aliases).
+pub fn write_manifest(path: &Path, provenance: &Provenance) -> Result<()> {
+    let input_paths: Vec<std::path::PathBuf> = provenance
+        .inputs
+        .iter()
+        .map(|i| std::path::PathBuf::from(&i.path))
+        .collect();
+    let refs: Vec<&Path> = input_paths
+        .iter()
+        .map(std::path::PathBuf::as_path)
+        .collect();
+    write_manifest_checked(path, provenance, &refs)
+}
+
+/// Write a `Provenance` manifest, checking against the original un-lossy `Path` slices
+/// (protecting non-UTF-8 Unix filenames and hard-link aliases from being overwritten).
+pub fn write_manifest_checked(
+    path: &Path,
+    provenance: &Provenance,
+    input_paths: &[&Path],
+) -> Result<()> {
+    for &inp in input_paths {
+        if same_file(path, inp) {
+            return Err(Error::InvalidRule(format!(
+                "manifest output path '{}' must not overwrite input file '{}'",
+                path.display(),
+                inp.display()
+            )));
         }
     }
 
@@ -319,8 +400,14 @@ mod tests {
         let p2 = build_provenance("profile", &[("input", &input)]).unwrap();
         assert_ne!(p1.run_id, p2.run_id);
 
-        // Refuse overwriting input file
+        // Refuse overwriting input file directly or via hard link
         assert!(write_manifest(&input, &p1).is_err());
+        #[cfg(unix)]
+        {
+            let hardlink = dir.join("input_hardlink.json");
+            fs::hard_link(&input, &hardlink).unwrap();
+            assert!(write_manifest_checked(&hardlink, &p1, &[input.as_path()]).is_err());
+        }
 
         write_manifest(&manifest_path, &p1).unwrap();
         let raw = fs::read_to_string(&manifest_path).unwrap();
