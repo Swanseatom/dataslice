@@ -7,6 +7,7 @@ use dataslice_core::corr::CorrReport;
 use dataslice_core::diff::DiffReport;
 use dataslice_core::join::JoinCheckReport;
 use dataslice_core::profile::{ColumnKind, ColumnProfile, ProfileReport};
+use dataslice_core::provenance::Provenance;
 use owo_colors::OwoColorize;
 
 fn use_color() -> bool {
@@ -637,6 +638,25 @@ pub fn print_corr(report: &CorrReport, show_top_only: bool) {
             ]);
         }
         println!("{table}");
+    }
+}
+
+pub fn print_provenance(prov: &Provenance) {
+    println!();
+    println!("{}", "Provenance".bold().cyan());
+    println!(
+        "  run_id: {}  |  time: {}  |  tool: {} v{}  |  cmd: {}",
+        prov.run_id, prov.timestamp_utc, prov.tool_name, prov.tool_version, prov.command
+    );
+    for input in &prov.inputs {
+        println!(
+            "  {}  {}  ({} | {} bytes)  sha256:{}",
+            input.role.bold(),
+            input.path,
+            input.format,
+            input.size_bytes,
+            input.sha256
+        );
     }
 }
 

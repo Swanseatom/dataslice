@@ -1,0 +1,333 @@
+//! Cryptographic provenance metadata and streaming SHA-256 hashing for reproducible DQ reports.
+
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::arrow_ext::format_epoch_days;
+use crate::io::FileFormat;
+use crate::{Error, Result};
+
+const HASH_BUF_SIZE: usize = 65_536;
+const SECS_PER_DAY: u64 = 86_400;
+
+static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileProvenance {
+    pub role: String,
+    pub path: String,
+    pub format: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Provenance {
+    pub run_id: String,
+    pub timestamp_utc: String,
+    pub tool_name: String,
+    pub tool_version: String,
+    pub command: String,
+    pub inputs: Vec<FileProvenance>,
+}
+
+/// Pre-analysis file identity snapshot used to detect mid-run mutation (TOCTOU).
+#[derive(Debug, Clone)]
+pub struct InputSnapshot {
+    pub role: String,
+    pub path: std::path::PathBuf,
+    size_bytes: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+}
+
+/// Snapshot of run start time and input identities captured before reading datasets.
+#[derive(Debug, Clone)]
+pub struct RunSnapshot {
+    pub start_time: SystemTime,
+    pub inputs: Vec<InputSnapshot>,
+}
+
+fn capture_input(role: &str, path: &Path) -> Result<InputSnapshot> {
+    let meta = fs::metadata(path)?;
+    #[cfg(unix)]
+    let dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    Ok(InputSnapshot {
+        role: role.to_string(),
+        path: path.to_path_buf(),
+        size_bytes: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        dev_ino,
+    })
+}
+
+/// Capture start timestamp and file identity metadata for all inputs prior to analysis.
+pub fn snapshot_inputs(inputs: &[(&str, &Path)]) -> Result<RunSnapshot> {
+    let start_time = SystemTime::now();
+    let mut snapped = Vec::with_capacity(inputs.len());
+    for &(role, path) in inputs {
+        snapped.push(capture_input(role, path)?);
+    }
+    Ok(RunSnapshot {
+        start_time,
+        inputs: snapped,
+    })
+}
+
+fn to_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Compute the lowercase hex SHA-256 digest and byte length of a file using constant memory.
+pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; HASH_BUF_SIZE];
+    let mut total_bytes = 0u64;
+
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total_bytes = total_bytes.saturating_add(n as u64);
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+
+    let digest = hasher.finalize();
+    Ok((to_hex_lower(digest.as_slice()), total_bytes))
+}
+
+fn detect_format(path: &Path) -> String {
+    FileFormat::from_path(path)
+        .map(|f| f.as_str().to_string())
+        .unwrap_or_else(|_| {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| "unknown".to_string())
+        })
+}
+
+/// Inspect a file and return its `FileProvenance` (role, path, format, size, SHA-256).
+pub fn file_provenance(role: &str, path: &Path) -> Result<FileProvenance> {
+    let (sha256, size_bytes) = sha256_file(path)?;
+    Ok(FileProvenance {
+        role: role.to_string(),
+        path: path.display().to_string(),
+        format: detect_format(path),
+        size_bytes,
+        sha256,
+    })
+}
+
+/// Format a `SystemTime` as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+fn format_utc_timestamp(now: SystemTime) -> String {
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / SECS_PER_DAY) as i32;
+    let sod = secs % SECS_PER_DAY;
+    let hh = sod / 3_600;
+    let mm = (sod % 3_600) / 60;
+    let ss = sod % 60;
+    format!("{}T{hh:02}:{mm:02}:{ss:02}Z", format_epoch_days(days))
+}
+
+fn next_run_id(now: SystemTime) -> String {
+    let nanos = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("ds-{nanos:x}-{pid:x}-{seq:x}")
+}
+
+/// Build a reproducible `Provenance` record for the given command and `(role, path)` inputs.
+pub fn build_provenance(command: &str, inputs: &[(&str, &Path)]) -> Result<Provenance> {
+    let snap = snapshot_inputs(inputs)?;
+    finalize_provenance(command, &snap)
+}
+
+/// Hash all inputs from a pre-analysis `RunSnapshot`, returning an error if any input
+/// changed (size, modification time, or Unix `(dev, ino)`) during the run.
+pub fn finalize_provenance(command: &str, snapshot: &RunSnapshot) -> Result<Provenance> {
+    let mut hashed = Vec::with_capacity(snapshot.inputs.len());
+    for inp in &snapshot.inputs {
+        let after = capture_input(&inp.role, &inp.path)?;
+        #[cfg(unix)]
+        let inode_changed = after.dev_ino != inp.dev_ino;
+        #[cfg(not(unix))]
+        let inode_changed = false;
+
+        if inode_changed || after.size_bytes != inp.size_bytes || after.modified != inp.modified {
+            return Err(Error::Io(io::Error::other(format!(
+                "input file '{}' changed while analysis was running",
+                inp.path.display()
+            ))));
+        }
+
+        let (sha256, size_bytes) = sha256_file(&inp.path)?;
+        if size_bytes != inp.size_bytes {
+            return Err(Error::Io(io::Error::other(format!(
+                "input file '{}' changed while hashing",
+                inp.path.display()
+            ))));
+        }
+        hashed.push(FileProvenance {
+            role: inp.role.clone(),
+            path: inp.path.display().to_string(),
+            format: detect_format(&inp.path),
+            size_bytes,
+            sha256,
+        });
+    }
+
+    Ok(Provenance {
+        run_id: next_run_id(snapshot.start_time),
+        timestamp_utc: format_utc_timestamp(snapshot.start_time),
+        tool_name: "dataslice".to_string(),
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        command: command.to_string(),
+        inputs: hashed,
+    })
+}
+
+/// Write a `Provenance` manifest as pretty-printed JSON (with trailing newline).
+/// Refuses to overwrite any file listed in `provenance.inputs`.
+pub fn write_manifest(path: &Path, provenance: &Provenance) -> Result<()> {
+    if let Ok(target_canon) = fs::canonicalize(path) {
+        for inp in &provenance.inputs {
+            if let Ok(inp_canon) = fs::canonicalize(&inp.path) {
+                if target_canon == inp_canon {
+                    return Err(Error::InvalidRule(format!(
+                        "manifest output path '{}' must not overwrite input file '{}'",
+                        path.display(),
+                        inp.path
+                    )));
+                }
+            }
+        }
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut json = serde_json::to_string_pretty(provenance)?;
+    json.push('\n');
+    fs::write(path, json)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::Duration;
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        let pid = std::process::id();
+        std::env::temp_dir().join(format!("dataslice_{pid}_{name}"))
+    }
+
+    #[test]
+    fn sha256_matches_known_abc_vector() {
+        let path = temp_path("sha256_abc.bin");
+        let mut f = File::create(&path).unwrap();
+        f.write_all(b"abc").unwrap();
+        drop(f);
+
+        let (hex, size) = sha256_file(&path).unwrap();
+        assert_eq!(size, 3);
+        assert_eq!(
+            hex,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sha256_handles_empty_and_multichunk_files() {
+        let empty = temp_path("sha256_empty.bin");
+        File::create(&empty).unwrap();
+        let (hex, size) = sha256_file(&empty).unwrap();
+        assert_eq!(size, 0);
+        assert_eq!(
+            hex,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let _ = fs::remove_file(&empty);
+
+        // > 64 KiB non-multiple of buffer size (150_000 bytes of 'a')
+        let big = temp_path("sha256_big.bin");
+        let data = vec![b'a'; 150_000];
+        fs::write(&big, &data).unwrap();
+        let (hex_big, size_big) = sha256_file(&big).unwrap();
+        assert_eq!(size_big, 150_000);
+        let mut expected = Sha256::new();
+        expected.update(&data);
+        assert_eq!(hex_big, to_hex_lower(expected.finalize().as_slice()));
+        let _ = fs::remove_file(&big);
+    }
+
+    #[test]
+    fn formats_utc_timestamps_and_detects_formats() {
+        assert_eq!(format_utc_timestamp(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        // 2024-02-29T23:59:59Z (leap day)
+        let leap = UNIX_EPOCH + Duration::from_secs(1_709_251_199);
+        assert_eq!(format_utc_timestamp(leap), "2024-02-29T23:59:59Z");
+
+        assert_eq!(detect_format(Path::new("rules.json")), "json");
+        assert_eq!(detect_format(Path::new("noext")), "unknown");
+        assert_eq!(detect_format(Path::new("trailing.")), "unknown");
+    }
+
+    #[test]
+    fn roundtrips_manifest_and_refuses_input_overwrite() {
+        let dir = temp_path("manifest_dir");
+        let input = dir.join("input.csv");
+        let manifest_path = dir.join("nested/manifest.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&input, "a,b\n1,2\n").unwrap();
+
+        let p1 = build_provenance("profile", &[("input", &input)]).unwrap();
+        let p2 = build_provenance("profile", &[("input", &input)]).unwrap();
+        assert_ne!(p1.run_id, p2.run_id);
+
+        // Refuse overwriting input file
+        assert!(write_manifest(&input, &p1).is_err());
+
+        write_manifest(&manifest_path, &p1).unwrap();
+        let raw = fs::read_to_string(&manifest_path).unwrap();
+        assert!(raw.ends_with('\n'));
+        let loaded: Provenance = serde_json::from_str(&raw).unwrap();
+        assert_eq!(loaded, p1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
