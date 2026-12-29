@@ -318,11 +318,52 @@ pub fn write_manifest(path: &Path, provenance: &Provenance) -> Result<()> {
     write_manifest_checked(path, provenance, &refs)
 }
 
+/// Write a `Provenance` manifest atomically, comparing the destination against the
+/// stable input identities (`dev_ino` on Unix) captured in `snapshot` before analysis.
+pub fn write_manifest_for_snapshot(
+    path: &Path,
+    provenance: &Provenance,
+    snapshot: &RunSnapshot,
+) -> Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
+
+    let mut json = serde_json::to_string_pretty(provenance)?;
+    json.push('\n');
+
+    let pid = std::process::id();
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.dataslice-{pid}-{seq}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("manifest")
+    );
+
+    #[cfg(unix)]
+    {
+        let ids: Vec<(u64, u64)> = snapshot.inputs.iter().map(|i| i.dev_ino).collect();
+        unix_write_manifest_at(parent, path, &tmp_name, json.as_bytes(), &ids)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let refs: Vec<&Path> = snapshot.inputs.iter().map(|i| i.path.as_path()).collect();
+        write_manifest_non_unix(parent, path, &tmp_name, json.as_bytes(), &refs)
+    }
+}
+
 /// Write a `Provenance` manifest atomically via an exclusively created sibling temp file
 /// (`create_new(true)` + `rename`), checking against the original un-lossy `Path` slices.
 /// Never truncates an existing inode (symlink or hard-link target).
 /// On Unix, pins the destination directory handle (`O_DIRECTORY`) so symlink redirection
-/// of a parent directory cannot cause `renameat` to overwrite an input file.
+/// of a parent directory cannot cause `renameat` to overwrite an input file, and fails
+/// closed if any input metadata lookup fails.
 pub fn write_manifest_checked(
     path: &Path,
     provenance: &Provenance,
@@ -350,39 +391,56 @@ pub fn write_manifest_checked(
 
     #[cfg(unix)]
     {
-        unix_write_manifest_at(parent, path, &tmp_name, json.as_bytes(), input_paths)
+        use std::os::unix::fs::MetadataExt;
+        let mut ids = Vec::with_capacity(input_paths.len());
+        for &inp in input_paths {
+            let meta = fs::metadata(inp)?;
+            ids.push((meta.dev(), meta.ino()));
+        }
+        unix_write_manifest_at(parent, path, &tmp_name, json.as_bytes(), &ids)
     }
 
     #[cfg(not(unix))]
     {
-        for &inp in input_paths {
-            if same_file(path, inp) {
-                return Err(Error::InvalidRule(format!(
-                    "manifest output path '{}' must not overwrite input file '{}'",
-                    path.display(),
-                    inp.display()
-                )));
-            }
-        }
-
-        let tmp_path = parent.join(tmp_name);
-        let mut tmp = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        if let Err(e) = tmp.write_all(json.as_bytes()).and_then(|()| tmp.sync_all()) {
-            drop(tmp);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(Error::Io(e));
-        }
-        drop(tmp);
-
-        if let Err(e) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(Error::Io(e));
-        }
-        Ok(())
+        write_manifest_non_unix(parent, path, &tmp_name, json.as_bytes(), input_paths)
     }
+}
+
+#[cfg(not(unix))]
+fn write_manifest_non_unix(
+    parent: &Path,
+    path: &Path,
+    tmp_name: &str,
+    bytes: &[u8],
+    input_paths: &[&Path],
+) -> Result<()> {
+    for &inp in input_paths {
+        if same_file(path, inp) {
+            return Err(Error::InvalidRule(format!(
+                "manifest output path '{}' must not overwrite input file '{}'",
+                path.display(),
+                inp.display()
+            )));
+        }
+    }
+
+    let tmp_path = parent.join(tmp_name);
+    let mut tmp = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    if let Err(e) = tmp.write_all(bytes).and_then(|()| tmp.sync_all()) {
+        drop(tmp);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Error::Io(e));
+    }
+    drop(tmp);
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Error::Io(e));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -391,11 +449,10 @@ fn unix_write_manifest_at(
     dest_path: &Path,
     tmp_name: &str,
     bytes: &[u8],
-    input_paths: &[&Path],
+    input_dev_inos: &[(u64, u64)],
 ) -> Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::FromRawFd;
 
     struct DirFd(libc::c_int);
@@ -457,25 +514,19 @@ fn unix_write_manifest_at(
         )
     } == 0;
 
-    for &inp in input_paths {
-        if let Ok(meta) = fs::metadata(inp) {
-            let inp_dev = meta.dev();
-            let inp_ino = meta.ino();
-            #[allow(clippy::unnecessary_cast)]
-            let matches_followed = dest_exists
-                && dest_stat.st_dev as u64 == inp_dev
-                && dest_stat.st_ino as u64 == inp_ino;
-            #[allow(clippy::unnecessary_cast)]
-            let matches_link = dest_lexists
-                && dest_lstat.st_dev as u64 == inp_dev
-                && dest_lstat.st_ino as u64 == inp_ino;
-            if matches_followed || matches_link {
-                return Err(Error::InvalidRule(format!(
-                    "manifest output path '{}' must not overwrite input file '{}'",
-                    dest_path.display(),
-                    inp.display()
-                )));
-            }
+    for &(inp_dev, inp_ino) in input_dev_inos {
+        #[allow(clippy::unnecessary_cast)]
+        let matches_followed =
+            dest_exists && dest_stat.st_dev as u64 == inp_dev && dest_stat.st_ino as u64 == inp_ino;
+        #[allow(clippy::unnecessary_cast)]
+        let matches_link = dest_lexists
+            && dest_lstat.st_dev as u64 == inp_dev
+            && dest_lstat.st_ino as u64 == inp_ino;
+        if matches_followed || matches_link {
+            return Err(Error::InvalidRule(format!(
+                "manifest output path '{}' must not overwrite an input file",
+                dest_path.display()
+            )));
         }
     }
 

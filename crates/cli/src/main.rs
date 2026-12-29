@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use dataslice_core::corr::CorrMethod;
 use dataslice_core::profile::ProfileOptions;
 use dataslice_core::provenance::{
-    finalize_provenance, snapshot_inputs, write_manifest_checked, Provenance, RunSnapshot,
+    finalize_provenance, snapshot_inputs, write_manifest_for_snapshot, Provenance, RunSnapshot,
 };
 use serde::Serialize;
 
@@ -93,8 +93,7 @@ fn finish_provenance(
     };
     let prov = finalize_provenance(command, &snap)?;
     if let Some(ref mp) = args.manifest {
-        let input_paths: Vec<&Path> = snap.inputs.iter().map(|i| i.path.as_path()).collect();
-        write_manifest_checked(mp, &prov, &input_paths)?;
+        write_manifest_for_snapshot(mp, &prov, &snap)?;
     }
     Ok(Some(prov))
 }
