@@ -138,6 +138,16 @@ fn write_stdout_ignore_broken_pipe(bytes: &[u8]) -> Result<()> {
     }
 }
 
+fn should_fail_check(
+    report: &dataslice_core::check::CheckReport,
+    fail_on_severity: Option<SeverityArg>,
+) -> bool {
+    match fail_on_severity {
+        Some(sev) => report.has_failure_at_or_above(sev.into_core()),
+        None => !report.all_passed,
+    }
+}
+
 fn emit_report<T: Serialize>(
     fmt: OutputFormat,
     report: &T,
@@ -582,11 +592,7 @@ fn main() -> Result<()> {
                 html::check_html,
                 render::print_check,
             )?;
-            let should_fail = match fail_on_severity {
-                Some(sev) => report.has_failure_at_or_above(sev.into_core()),
-                None => !report.all_passed,
-            };
-            if should_fail {
+            if should_fail_check(&report, fail_on_severity) {
                 std::process::exit(1);
             }
         }
@@ -680,5 +686,46 @@ mod tests {
             "blocker",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn should_fail_check_gates_by_severity() {
+        use dataslice_core::check::{CheckReport, DqDimension, RuleResult, Severity};
+        let report = CheckReport {
+            path: "data.parquet".to_string(),
+            ruleset_name: None,
+            ruleset_version: None,
+            ruleset_description: None,
+            rows: 10,
+            passed_count: 1,
+            failed_count: 1,
+            all_passed: false,
+            dimensions: vec![],
+            results: vec![
+                RuleResult {
+                    column: "id".to_string(),
+                    check: "unique".to_string(),
+                    dimension: DqDimension::Uniqueness,
+                    severity: Severity::Critical,
+                    rationale: None,
+                    passed: true,
+                    detail: "ok".to_string(),
+                },
+                RuleResult {
+                    column: "note".to_string(),
+                    check: "max_null_pct <= 5.0%".to_string(),
+                    dimension: DqDimension::Completeness,
+                    severity: Severity::Medium,
+                    rationale: None,
+                    passed: false,
+                    detail: "10%".to_string(),
+                },
+            ],
+        };
+        assert!(should_fail_check(&report, None));
+        assert!(should_fail_check(&report, Some(SeverityArg::Low)));
+        assert!(should_fail_check(&report, Some(SeverityArg::Medium)));
+        assert!(!should_fail_check(&report, Some(SeverityArg::High)));
+        assert!(!should_fail_check(&report, Some(SeverityArg::Critical)));
     }
 }

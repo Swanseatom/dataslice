@@ -848,6 +848,28 @@ mod tests {
             .collect();
         assert_eq!(dims, vec!["completeness", "accuracy", "uniqueness"]);
 
+        // Default Validity inference for min/max/allowed_values + duplicate column rules + remaining variants
+        let multi: RuleSet = serde_json::from_str(
+            r#"{
+                "rules": [
+                    {"column": "lgd", "min": 0.0, "max": 2.0},
+                    {"column": "lgd", "max_null_pct": 0.0, "dimension": "timeliness", "severity": "medium"},
+                    {"column": "note", "allowed_values": ["ok"]},
+                    {"column": "trade_id", "unique": true, "dimension": "consistency"},
+                    {"column": "note", "max_null_pct": 100.0, "dimension": "stability"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let multi_report = check_file(&path, &multi).unwrap();
+        assert_eq!(multi_report.results[0].dimension, DqDimension::Validity);
+        assert_eq!(multi_report.results[1].dimension, DqDimension::Validity);
+        assert_eq!(multi_report.results[2].dimension, DqDimension::Timeliness);
+        assert_eq!(multi_report.results[2].severity, Severity::Medium);
+        assert_eq!(multi_report.results[3].dimension, DqDimension::Validity);
+        assert_eq!(multi_report.results[4].dimension, DqDimension::Consistency);
+        assert_eq!(multi_report.results[5].dimension, DqDimension::Stability);
+
         let _ = std::fs::remove_file(&path);
     }
 }

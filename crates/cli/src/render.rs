@@ -1,6 +1,6 @@
 use std::io::{self, IsTerminal, Write};
 
-use crate::fmt::fmt_num;
+use crate::fmt::{fmt_num, fmt_version, non_empty, sanitize_term};
 use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, Color, ContentArrangement, Table};
 use dataslice_core::check::CheckReport;
 use dataslice_core::corr::CorrReport;
@@ -703,11 +703,15 @@ pub fn print_provenance(prov: &Provenance) -> io::Result<()> {
 
 pub fn print_check(report: &CheckReport) -> io::Result<()> {
     let mut out = io::stdout();
+    write_check(&mut out, report)
+}
+
+pub fn write_check(out: &mut impl Write, report: &CheckReport) -> io::Result<()> {
     writeln!(
         out,
         "{} {}  [{} rows | {} passed | {} failed]",
         "dataslice check".bold().cyan(),
-        report.path.bold(),
+        sanitize_term(&report.path).bold(),
         report.rows,
         report.passed_count.green(),
         if report.failed_count > 0 {
@@ -716,23 +720,24 @@ pub fn print_check(report: &CheckReport) -> io::Result<()> {
             report.failed_count.to_string()
         },
     )?;
-    fn non_empty(opt: &Option<String>) -> Option<&str> {
-        opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    }
     let label = match (
         non_empty(&report.ruleset_name),
         non_empty(&report.ruleset_version),
     ) {
-        (Some(n), Some(v)) => Some(format!("{n} (v{v})")),
-        (Some(n), None) => Some(n.to_string()),
-        (None, Some(v)) => Some(format!("v{v}")),
+        (Some(n), Some(v)) => Some(format!(
+            "{} (v{})",
+            sanitize_term(n),
+            sanitize_term(fmt_version(v))
+        )),
+        (Some(n), None) => Some(sanitize_term(n)),
+        (None, Some(v)) => Some(format!("v{}", sanitize_term(fmt_version(v)))),
         (None, None) => None,
     };
     if let Some(label) = label {
         writeln!(out, "  ruleset: {}", label.bold())?;
     }
     if let Some(desc) = non_empty(&report.ruleset_description) {
-        writeln!(out, "  {desc}")?;
+        writeln!(out, "  {}", sanitize_term(desc))?;
     }
 
     if !report.dimensions.is_empty() {
@@ -800,15 +805,67 @@ pub fn print_check(report: &CheckReport) -> io::Result<()> {
             status,
             sev_cell,
             Cell::new(r.dimension.as_str()),
-            Cell::new(&r.column),
-            Cell::new(&r.check),
-            Cell::new(&r.detail),
+            Cell::new(sanitize_term(&r.column)),
+            Cell::new(sanitize_term(&r.check)),
+            Cell::new(sanitize_term(&r.detail)),
         ];
         if has_rationale {
-            row.push(Cell::new(non_empty(&r.rationale).unwrap_or("")));
+            row.push(Cell::new(
+                non_empty(&r.rationale)
+                    .map(sanitize_term)
+                    .unwrap_or_default(),
+            ));
         }
         table.add_row(row);
     }
     writeln!(out, "{table}")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dataslice_core::check::{DimensionSummary, DqDimension, RuleResult, Severity};
+
+    #[test]
+    fn write_check_sanitizes_controls_and_dedups_version_prefix() {
+        let report = CheckReport {
+            path: "data.parquet".to_string(),
+            ruleset_name: Some("Credit\x1b[38;5;199mRules\nOne".to_string()),
+            ruleset_version: Some("v2.0".to_string()),
+            ruleset_description: Some("Line1\r\nLine2".to_string()),
+            rows: 5,
+            passed_count: 1,
+            failed_count: 1,
+            all_passed: false,
+            dimensions: vec![DimensionSummary {
+                dimension: DqDimension::Completeness,
+                passed: 1,
+                failed: 1,
+                status: "FAIL".to_string(),
+            }],
+            results: vec![RuleResult {
+                column: "col\x07".to_string(),
+                check: "max_null_pct <= 0.0%".to_string(),
+                dimension: DqDimension::Completeness,
+                severity: Severity::High,
+                rationale: Some("why\x1b]0;title\x07\nnow".to_string()),
+                passed: false,
+                detail: "actual 50.00%".to_string(),
+            }],
+        };
+        let mut buf = Vec::new();
+        write_check(&mut buf, &report).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(!text.contains("\x1b[38;5;199m"));
+        assert!(!text.contains("Credit\x1b"));
+        assert!(!text.contains("\x1b]0;title"));
+        assert!(!text.contains('\x07'));
+        assert!(text.contains("(v2.0)"));
+        assert!(!text.contains("(vv2.0)"));
+        assert!(text.contains("Line1  Line2"));
+        assert!(text.contains("DQ Dimension Summary"));
+        assert!(text.contains("Rule Results"));
+        assert!(text.contains("Rationale"));
+    }
 }

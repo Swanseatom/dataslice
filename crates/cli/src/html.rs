@@ -1,4 +1,4 @@
-use crate::fmt::fmt_num;
+use crate::fmt::{fmt_num, fmt_version, non_empty};
 use dataslice_core::check::CheckReport;
 use dataslice_core::corr::{CorrMethod, CorrReport};
 use dataslice_core::diff::DiffReport;
@@ -468,10 +468,6 @@ pub fn append_provenance_html(mut page: String, prov: &Provenance) -> String {
     }
 }
 
-fn non_empty(opt: &Option<String>) -> Option<&str> {
-    opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
-}
-
 pub fn check_html(report: &CheckReport) -> String {
     let mut b = format!(
         "<h1>dataslice check: <code>{}</code></h1><div class=\"meta\">Rows: {} &middot; Passed: {} &middot; Failed: {}</div>",
@@ -486,10 +482,14 @@ pub fn check_html(report: &CheckReport) -> String {
         non_empty(&report.ruleset_version),
     ) {
         (Some(name), Some(ver)) => {
-            meta.push_str(&format!("<strong>{}</strong> v{}", esc(name), esc(ver)));
+            meta.push_str(&format!(
+                "<strong>{}</strong> v{}",
+                esc(name),
+                esc(fmt_version(ver))
+            ));
         }
         (Some(name), None) => meta.push_str(&format!("<strong>{}</strong>", esc(name))),
-        (None, Some(ver)) => meta.push_str(&format!("v{}", esc(ver))),
+        (None, Some(ver)) => meta.push_str(&format!("v{}", esc(fmt_version(ver)))),
         (None, None) => {}
     }
     if let Some(desc) = non_empty(&report.ruleset_description) {
@@ -575,21 +575,40 @@ mod tests {
             passed_count: 1,
             failed_count: 0,
             all_passed: true,
-            dimensions: vec![DimensionSummary {
-                dimension: DqDimension::Uniqueness,
-                passed: 1,
-                failed: 0,
-                status: "PASS".to_string(),
-            }],
-            results: vec![RuleResult {
-                column: "id".to_string(),
-                check: "unique".to_string(),
-                dimension: DqDimension::Uniqueness,
-                severity: Severity::Critical,
-                rationale: rationale.map(str::to_string),
-                passed: true,
-                detail: "all unique".to_string(),
-            }],
+            dimensions: vec![
+                DimensionSummary {
+                    dimension: DqDimension::Uniqueness,
+                    passed: 1,
+                    failed: 0,
+                    status: "PASS".to_string(),
+                },
+                DimensionSummary {
+                    dimension: DqDimension::Validity,
+                    passed: 0,
+                    failed: 1,
+                    status: "FAIL".to_string(),
+                },
+            ],
+            results: vec![
+                RuleResult {
+                    column: "id".to_string(),
+                    check: "unique".to_string(),
+                    dimension: DqDimension::Uniqueness,
+                    severity: Severity::Critical,
+                    rationale: rationale.map(str::to_string),
+                    passed: true,
+                    detail: "all unique".to_string(),
+                },
+                RuleResult {
+                    column: "lgd".to_string(),
+                    check: "max <= 1".to_string(),
+                    dimension: DqDimension::Validity,
+                    severity: Severity::High,
+                    rationale: None,
+                    passed: false,
+                    detail: "actual max 1.2".to_string(),
+                },
+            ],
         }
     }
 
@@ -597,15 +616,18 @@ mod tests {
     fn check_html_escapes_and_handles_partial_or_blank_metadata() {
         let hostile = sample_report(
             Some("A & B"),
-            Some("1.0<script>"),
+            Some("v1.0<script>"),
             Some("\"quoted\" 'desc'"),
             Some("<b>why</b>"),
         );
         let html = check_html(&hostile);
         assert!(html.contains("<strong>A &amp; B</strong> v1.0&lt;script&gt;"));
+        assert!(!html.contains("vv1.0"));
         assert!(html.contains("&quot;quoted&quot; &#39;desc&#39;"));
         assert!(html.contains("<td>&lt;b&gt;why&lt;/b&gt;</td>"));
         assert!(html.contains("<th class=\"num\">Passed</th>"));
+        assert!(html.contains("<span class=\"badge pass\">PASS</span>"));
+        assert!(html.contains("<span class=\"badge fail\">FAIL</span>"));
 
         let ver_only = sample_report(None, Some("1.0"), None, Some("  "));
         let h_ver = check_html(&ver_only);

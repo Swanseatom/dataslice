@@ -1,4 +1,4 @@
-use crate::fmt::fmt_num;
+use crate::fmt::{fmt_num, fmt_version, non_empty};
 use dataslice_core::check::CheckReport;
 use dataslice_core::corr::{CorrMethod, CorrReport};
 use dataslice_core::diff::DiffReport;
@@ -13,6 +13,8 @@ fn md_cell(s: &str) -> String {
         match ch {
             '\\' => out.push_str("\\\\"),
             '|' => out.push_str("\\|"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
             '\n' | '\r' => out.push(' '),
             '`' => out.push_str("\\`"),
             '<' => out.push_str("&lt;"),
@@ -23,12 +25,10 @@ fn md_cell(s: &str) -> String {
     out
 }
 
-fn non_empty(opt: &Option<String>) -> Option<&str> {
-    opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
-}
-
 /// Format text as a CommonMark inline code span safe inside a Markdown table cell.
 /// Does NOT HTML-entity-encode `<`/`>` (which are literal inside code spans).
+/// Tracks consecutive backslashes so every `|` is preceded by an odd number of `\`,
+/// preventing GFM's table scanner from splitting a cell out of the code span.
 fn md_code(s: &str) -> String {
     if s.is_empty() {
         return "*(empty)*".to_string();
@@ -36,23 +36,37 @@ fn md_code(s: &str) -> String {
     let mut cleaned = String::with_capacity(s.len());
     let mut max_run = 0usize;
     let mut run = 0usize;
+    let mut bs_run = 0usize;
     for ch in s.chars() {
         match ch {
+            '\\' => {
+                run = 0;
+                bs_run += 1;
+                cleaned.push('\\');
+            }
             '|' => {
                 run = 0;
-                cleaned.push_str("\\|");
+                if bs_run % 2 == 1 {
+                    cleaned.push_str("\\\\|");
+                } else {
+                    cleaned.push_str("\\|");
+                }
+                bs_run = 0;
             }
             '\n' | '\r' => {
                 run = 0;
+                bs_run = 0;
                 cleaned.push(' ');
             }
             '`' => {
+                bs_run = 0;
                 run += 1;
                 max_run = max_run.max(run);
                 cleaned.push('`');
             }
             _ => {
                 run = 0;
+                bs_run = 0;
                 cleaned.push(ch);
             }
         }
@@ -444,8 +458,11 @@ pub fn provenance_md(prov: &Provenance) -> String {
 pub fn check_md(report: &CheckReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "## dataslice check: `{}`\n\n- **Rows:** {} | **Passed:** {} | **Failed:** {}\n",
-        report.path, report.rows, report.passed_count, report.failed_count
+        "## dataslice check: {}\n\n- **Rows:** {} | **Passed:** {} | **Failed:** {}\n",
+        md_code(&report.path),
+        report.rows,
+        report.passed_count,
+        report.failed_count
     ));
     match (
         non_empty(&report.ruleset_name),
@@ -455,11 +472,13 @@ pub fn check_md(report: &CheckReport) -> String {
             out.push_str(&format!(
                 "- **Ruleset:** {} (v{})\n",
                 md_cell(n),
-                md_cell(v)
+                md_cell(fmt_version(v))
             ));
         }
         (Some(n), None) => out.push_str(&format!("- **Ruleset:** {}\n", md_cell(n))),
-        (None, Some(v)) => out.push_str(&format!("- **Ruleset:** v{}\n", md_cell(v))),
+        (None, Some(v)) => {
+            out.push_str(&format!("- **Ruleset:** v{}\n", md_cell(fmt_version(v))));
+        }
         (None, None) => {}
     }
     if let Some(desc) = non_empty(&report.ruleset_description) {
@@ -526,7 +545,7 @@ pub fn check_md(report: &CheckReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dataslice_core::check::{DqDimension, RuleResult, Severity};
+    use dataslice_core::check::{DimensionSummary, DqDimension, RuleResult, Severity};
 
     fn sample_report(
         name: Option<&str>,
@@ -541,18 +560,42 @@ mod tests {
             ruleset_description: desc.map(str::to_string),
             rows: 10,
             passed_count: 1,
-            failed_count: 0,
-            all_passed: true,
-            dimensions: vec![],
-            results: vec![RuleResult {
-                column: "id".to_string(),
-                check: "unique".to_string(),
-                dimension: DqDimension::Uniqueness,
-                severity: Severity::Critical,
-                rationale: rationale.map(str::to_string),
-                passed: true,
-                detail: "all unique".to_string(),
-            }],
+            failed_count: 1,
+            all_passed: false,
+            dimensions: vec![
+                DimensionSummary {
+                    dimension: DqDimension::Uniqueness,
+                    passed: 1,
+                    failed: 0,
+                    status: "PASS".to_string(),
+                },
+                DimensionSummary {
+                    dimension: DqDimension::Validity,
+                    passed: 0,
+                    failed: 1,
+                    status: "FAIL".to_string(),
+                },
+            ],
+            results: vec![
+                RuleResult {
+                    column: "id".to_string(),
+                    check: "unique".to_string(),
+                    dimension: DqDimension::Uniqueness,
+                    severity: Severity::Critical,
+                    rationale: rationale.map(str::to_string),
+                    passed: true,
+                    detail: "all unique".to_string(),
+                },
+                RuleResult {
+                    column: "col\\|<script>alert(1)</script>\\|x".to_string(),
+                    check: "min >= 0".to_string(),
+                    dimension: DqDimension::Validity,
+                    severity: Severity::High,
+                    rationale: None,
+                    passed: false,
+                    detail: "actual min -1".to_string(),
+                },
+            ],
         }
     }
 
@@ -560,23 +603,29 @@ mod tests {
     fn check_md_escapes_hostile_metadata_and_rationale() {
         let report = sample_report(
             Some("Credit | Rules"),
-            Some("1.0 <script>alert(1)</script>"),
-            Some("Line1\nLine2"),
-            Some("Must match a\\|b and \\`code\\`"),
+            Some("v1.0 <script>alert(1)</script>"),
+            Some("Line1\nLine2 ![px](https://evil.example/a)"),
+            Some("Must match a\\|b and \\`code\\` and [policy](javascript:alert(1))"),
         );
         let md = check_md(&report);
+        assert!(md.contains("### DQ Dimension Summary"));
+        assert!(md.contains("| uniqueness | PASS | 1 | 0 |"));
+        assert!(md.contains("| validity | FAIL | 0 | 1 |"));
         assert!(md.contains("### Rule Results"));
-        assert!(md.contains("Credit \\| Rules"));
-        assert!(md.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
-        assert!(!md.contains("<script>"));
-        assert!(md.contains("Line1 Line2"));
+        assert!(md.contains("Credit \\| Rules (v1.0 &lt;script&gt;alert(1)&lt;/script&gt;)"));
+        assert!(!md.contains("(vv1.0"));
+        assert!(!md.contains("<script>alert(1)</script> |"));
+        assert!(md.contains("Line1 Line2 !\\[px\\](https://evil.example/a)"));
         assert!(md.contains("a\\\\\\|b"));
         assert!(md.contains("\\\\\\`code\\\\\\`"));
+        assert!(md.contains("\\[policy\\](javascript:alert(1))"));
+        // Verify md_code keeps odd backslashes before `|` so GFM cannot break out `<script>`
+        assert!(md.contains("`col\\\\\\|<script>alert(1)</script>\\\\\\|x`"));
     }
 
     #[test]
     fn check_md_handles_version_only_and_blank_metadata() {
-        let ver_only = sample_report(None, Some("2.1"), None, Some("   "));
+        let ver_only = sample_report(None, Some("v2.1"), None, Some("   "));
         let md = check_md(&ver_only);
         assert!(md.contains("- **Ruleset:** v2.1\n"));
         assert!(!md.contains("| Rationale |"));
