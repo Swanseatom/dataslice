@@ -18,6 +18,13 @@
       "rationale": "Primary trade identifier must be unique across reporting rows."
     },
     {
+      "column": "trade_id",
+      "pattern": "^TRD_[0-9]+$",
+      "dimension": "validity",
+      "severity": "critical",
+      "rationale": "Primary trade identifier must match the TRD_<digits> convention."
+    },
+    {
       "column": "counterparty_id",
       "max_null_pct": 0.0,
       "dimension": "completeness",
@@ -34,13 +41,15 @@
     {
       "column": "segment",
       "allowed_values": ["CORP", "RETAIL", "SOV", "BANK"],
+      "no_whitespace": true,
       "dimension": "validity",
       "severity": "high",
-      "rationale": "Portfolio segment codes must match approved internal exposure classes."
+      "rationale": "Portfolio segment codes must match approved internal exposure classes without padding."
     },
     {
       "column": "currency",
       "allowed_values": ["USD", "EUR", "GBP", "JPY"],
+      "no_whitespace": true,
       "dimension": "validity",
       "severity": "high",
       "rationale": "ISO currency codes must match expected values without whitespace or casing drift."
