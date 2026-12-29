@@ -1,4 +1,4 @@
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal, Write};
 
 use crate::fmt::fmt_num;
 use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, Color, ContentArrangement, Table};
@@ -7,6 +7,7 @@ use dataslice_core::corr::CorrReport;
 use dataslice_core::diff::DiffReport;
 use dataslice_core::join::JoinCheckReport;
 use dataslice_core::profile::{ColumnKind, ColumnProfile, ProfileReport};
+use dataslice_core::provenance::Provenance;
 use owo_colors::OwoColorize;
 
 fn use_color() -> bool {
@@ -64,13 +65,15 @@ fn fmt_summary(col: &ColumnProfile) -> String {
     }
 }
 
-pub fn print_profile(report: &ProfileReport) {
+pub fn print_profile(report: &ProfileReport) -> io::Result<()> {
+    let mut out = io::stdout();
     let mode_tag = if report.streaming {
         " | streaming t-digest"
     } else {
         ""
     };
-    println!(
+    writeln!(
+        out,
         "{} {}  [{} | {} rows | {} cols{}]",
         "dataslice profile".bold().cyan(),
         report.path.bold(),
@@ -78,8 +81,8 @@ pub fn print_profile(report: &ProfileReport) {
         report.rows,
         report.columns,
         mode_tag,
-    );
-    println!();
+    )?;
+    writeln!(out)?;
 
     // Overview table
     let mut overview = Table::new();
@@ -106,7 +109,7 @@ pub fn print_profile(report: &ProfileReport) {
             Cell::new(fmt_summary(col)),
         ]);
     }
-    println!("{overview}");
+    writeln!(out, "{overview}")?;
 
     // Numeric tail stats table
     let numeric_cols: Vec<_> = report
@@ -116,8 +119,8 @@ pub fn print_profile(report: &ProfileReport) {
         .collect();
 
     if !numeric_cols.is_empty() {
-        println!();
-        println!("{}", "Numeric Tail Stats".bold());
+        writeln!(out)?;
+        writeln!(out, "{}", "Numeric Tail Stats".bold())?;
         let mut tails = Table::new();
         tails
             .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
@@ -143,14 +146,15 @@ pub fn print_profile(report: &ProfileReport) {
                 Cell::new(fmt_num(n.excess_kurtosis)),
             ]);
         }
-        println!("{tails}");
+        writeln!(out, "{tails}")?;
     }
 
     // Optional date coverage section
     if let Some(dc) = &report.date_coverage {
-        println!();
-        println!("{}", "Date Coverage".bold());
-        println!(
+        writeln!(out)?;
+        writeln!(out, "{}", "Date Coverage".bold())?;
+        writeln!(
+            out,
             "  {}  {} -> {}  ({} distinct / {} span days, {} missing calendar, {} missing weekdays)",
             dc.column.bold(),
             dc.summary.min_date.as_deref().unwrap_or("-"),
@@ -159,7 +163,7 @@ pub fn print_profile(report: &ProfileReport) {
             dc.summary.span_days.unwrap_or(0),
             dc.summary.missing_days.unwrap_or(0),
             dc.summary.missing_weekdays.unwrap_or(0),
-        );
+        )?;
     }
 
     // Warnings section
@@ -169,24 +173,25 @@ pub fn print_profile(report: &ProfileReport) {
         .filter(|c| !c.warnings.is_empty())
         .collect();
     if !warnings.is_empty() {
-        println!();
-        println!("{}", "Warnings".bold().yellow());
+        writeln!(out)?;
+        writeln!(out, "{}", "Warnings".bold().yellow())?;
         for col in warnings {
             for w in &col.warnings {
-                println!("  {} {}: {}", "!".yellow(), col.name.bold(), w);
+                writeln!(out, "  {} {}: {}", "!".yellow(), col.name.bold(), w)?;
             }
         }
     }
 
     // Optional group-by breakdown
     if let Some(grouped) = &report.grouped {
-        println!();
-        println!(
+        writeln!(out)?;
+        writeln!(
+            out,
             "{} (by {}{})",
             "Grouped Breakdown".bold(),
             grouped.column.bold(),
             if grouped.capped { ", capped" } else { "" }
-        );
+        )?;
         let mut table = Table::new();
         table
             .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
@@ -216,49 +221,66 @@ pub fn print_profile(report: &ProfileReport) {
                 ]);
             }
         }
-        println!("{table}");
+        writeln!(out, "{table}")?;
     }
+    Ok(())
 }
 
-pub fn print_diff(report: &DiffReport) {
-    println!(
+pub fn print_diff(report: &DiffReport) -> io::Result<()> {
+    let mut out = io::stdout();
+    writeln!(
+        out,
         "{} {} -> {}",
         "dataslice diff".bold().cyan(),
         report.left_path.bold(),
         report.right_path.bold(),
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "  rows: {} -> {} ({:+} | {:+.1}%)",
         report.left_rows, report.right_rows, report.row_delta, report.row_delta_pct,
-    );
+    )?;
 
     // Schema diff
-    println!();
-    println!("{}", "Schema Diff".bold());
+    writeln!(out)?;
+    writeln!(out, "{}", "Schema Diff".bold())?;
     if !report.schema_diff.has_changes {
-        println!("  {}", "No schema changes.".green());
+        writeln!(out, "  {}", "No schema changes.".green())?;
     } else {
         for c in &report.schema_diff.added_columns {
-            println!("  {} added   {} ({})", "+".green(), c.name.bold(), c.dtype);
+            writeln!(
+                out,
+                "  {} added   {} ({})",
+                "+".green(),
+                c.name.bold(),
+                c.dtype
+            )?;
         }
         for c in &report.schema_diff.removed_columns {
-            println!("  {} removed {} ({})", "-".red(), c.name.bold(), c.dtype);
+            writeln!(
+                out,
+                "  {} removed {} ({})",
+                "-".red(),
+                c.name.bold(),
+                c.dtype
+            )?;
         }
         for tc in &report.schema_diff.type_changes {
-            println!(
+            writeln!(
+                out,
                 "  {} retyped {} ({} -> {})",
                 "~".yellow(),
                 tc.name.bold(),
                 tc.left_dtype,
                 tc.right_dtype
-            );
+            )?;
         }
     }
 
     // Numeric drift table
     if !report.numeric_drifts.is_empty() {
-        println!();
-        println!("{}", "Numeric Drift".bold());
+        writeln!(out)?;
+        writeln!(out, "{}", "Numeric Drift".bold())?;
         let mut table = Table::new();
         table
             .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
@@ -310,13 +332,13 @@ pub fn print_diff(report: &DiffReport) {
                 Cell::new(flags),
             ]);
         }
-        println!("{table}");
+        writeln!(out, "{table}")?;
     }
 
     // Category drift table
     if !report.category_drifts.is_empty() {
-        println!();
-        println!("{}", "Category Drift".bold());
+        writeln!(out)?;
+        writeln!(out, "{}", "Category Drift".bold())?;
         let mut table = Table::new();
         table
             .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
@@ -352,14 +374,15 @@ pub fn print_diff(report: &DiffReport) {
                 Cell::new(format!("{:.1}pp", c.max_share_delta_pct)),
             ]);
         }
-        println!("{table}");
+        writeln!(out, "{table}")?;
     }
 
     // Date coverage diff
     if let Some(dc) = &report.date_coverage_diff {
-        println!();
-        println!("{}", "Date Coverage Diff".bold());
-        println!(
+        writeln!(out)?;
+        writeln!(out, "{}", "Date Coverage Diff".bold())?;
+        writeln!(
+            out,
             "  {}  [{} -> {}]  =>  [{} -> {}]  (+{} / -{} distinct days)",
             dc.column.bold(),
             dc.left_min.as_deref().unwrap_or("-"),
@@ -368,14 +391,15 @@ pub fn print_diff(report: &DiffReport) {
             dc.right_max.as_deref().unwrap_or("-"),
             dc.added_days,
             dc.removed_days,
-        );
+        )?;
     }
 
     // Restatements
     if let Some(r) = &report.restatements {
-        println!();
-        println!("{}", "Historical Restatements".bold());
-        println!(
+        writeln!(out)?;
+        writeln!(out, "{}", "Historical Restatements".bold())?;
+        writeln!(
+            out,
             "  key={}  overlap={}  left_only={}  right_only={}  changed={} ({:.1}%)",
             r.key_column.bold(),
             r.overlapping_keys,
@@ -383,14 +407,15 @@ pub fn print_diff(report: &DiffReport) {
             r.right_only_keys,
             r.changed_keys,
             r.changed_pct,
-        );
+        )?;
         if r.duplicate_left_keys > 0 || r.duplicate_right_keys > 0 {
-            println!(
+            writeln!(
+                out,
                 "  {} duplicate keys ignored (left: {}, right: {}) — restatement results may be order-dependent",
                 "!".yellow(),
                 r.duplicate_left_keys,
                 r.duplicate_right_keys
-            );
+            )?;
         }
         if !r.column_changes.is_empty() {
             let mut table = Table::new();
@@ -405,31 +430,35 @@ pub fn print_diff(report: &DiffReport) {
                     Cell::new(format!("{:.1}%", cc.changed_pct)),
                 ]);
             }
-            println!("{table}");
+            writeln!(out, "{table}")?;
         }
     }
+    Ok(())
 }
 
-pub fn print_join_check(report: &JoinCheckReport) {
-    println!(
+pub fn print_join_check(report: &JoinCheckReport) -> io::Result<()> {
+    let mut out = io::stdout();
+    writeln!(
+        out,
         "{} {}  ⋈  {}  [on={}]",
         "dataslice join-check".bold().cyan(),
         report.left_path.bold(),
         report.right_path.bold(),
         report.on.bold(),
-    );
+    )?;
     if report.dtype_mismatch {
-        println!(
+        writeln!(
+            out,
             "  {} dtype mismatch: {} vs {}",
             "!".yellow(),
             report.left.dtype.red(),
             report.right.dtype.red()
-        );
+        )?;
     } else {
-        println!("  key dtype: {} (matched)", report.left.dtype.green());
+        writeln!(out, "  key dtype: {} (matched)", report.left.dtype.green())?;
     }
 
-    println!();
+    writeln!(out)?;
     let mut table = Table::new();
     table
         .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
@@ -469,15 +498,17 @@ pub fn print_join_check(report: &JoinCheckReport) {
             Cell::new(report.right.max_multiplicity)
         },
     ]);
-    println!("{table}");
+    writeln!(out, "{table}")?;
 
-    println!();
-    println!("{}", "Left-Join Forecast".bold());
-    println!(
+    writeln!(out)?;
+    writeln!(out, "{}", "Left-Join Forecast".bold())?;
+    writeln!(
+        out,
         "  match rate: {:.1}% ({} / {} non-null left rows)",
         report.matched_left_row_pct, report.matched_left_rows, report.left.non_null_keys,
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "  orphan keys: {} distinct missing in right{}",
         report.unmatched_left_distinct_keys,
         if report.sample_orphan_keys.is_empty() {
@@ -485,21 +516,22 @@ pub fn print_join_check(report: &JoinCheckReport) {
         } else {
             format!("  (sample: {})", report.sample_orphan_keys.join(", "))
         }
-    );
+    )?;
     let fanout_line = format!(
         "  est. rows: {}  (fan-out: {:+} | {:+.1}%)",
         report.estimated_left_join_rows, report.fanout_rows, report.fanout_pct
     );
     if report.has_fanout {
-        println!("{}", fanout_line.yellow());
+        writeln!(out, "{}", fanout_line.yellow())?;
     } else {
-        println!("{fanout_line}");
+        writeln!(out, "{fanout_line}")?;
     }
 
     if let Some(ov) = &report.date_overlap {
-        println!();
-        println!("{}", "Date Window Overlap".bold());
-        println!(
+        writeln!(out)?;
+        writeln!(out, "{}", "Date Window Overlap".bold())?;
+        writeln!(
+            out,
             "  {}  left [{} -> {}]  right [{} -> {}]  ({} overlapping days)",
             ov.column.bold(),
             ov.left_min.as_deref().unwrap_or("-"),
@@ -507,16 +539,17 @@ pub fn print_join_check(report: &JoinCheckReport) {
             ov.right_min.as_deref().unwrap_or("-"),
             ov.right_max.as_deref().unwrap_or("-"),
             ov.overlap_days,
-        );
+        )?;
     }
 
     if !report.warnings.is_empty() {
-        println!();
-        println!("{}", "Warnings".bold().yellow());
+        writeln!(out)?;
+        writeln!(out, "{}", "Warnings".bold().yellow())?;
         for w in &report.warnings {
-            println!("  {} {}", "!".yellow(), w);
+            writeln!(out, "  {} {}", "!".yellow(), w)?;
         }
     }
+    Ok(())
 }
 
 /// Map correlation `r ∈ [-1, 1]` to a 24-bit ANSI RGB diverging palette:
@@ -547,23 +580,25 @@ fn short_label(name: &str, width: usize) -> String {
     }
 }
 
-pub fn print_corr(report: &CorrReport, show_top_only: bool) {
-    println!(
+pub fn print_corr(report: &CorrReport, show_top_only: bool) -> io::Result<()> {
+    let mut out = io::stdout();
+    writeln!(
+        out,
         "{} {}  [{} | {} rows | {} numeric cols]",
         "dataslice corr".bold().cyan(),
         report.path.bold(),
         report.method.as_str(),
         report.rows,
         report.columns.len(),
-    );
+    )?;
 
     if report.columns.is_empty() {
-        println!("  No numeric columns found.");
-        return;
+        writeln!(out, "  No numeric columns found.")?;
+        return Ok(());
     }
 
     if !show_top_only {
-        println!();
+        writeln!(out)?;
         let label_w = report
             .columns
             .iter()
@@ -574,19 +609,19 @@ pub fn print_corr(report: &CorrReport, show_top_only: bool) {
         let cell_w = 7;
 
         // Column header row
-        print!("{:width$} ", "", width = label_w);
+        write!(out, "{:width$} ", "", width = label_w)?;
         for col in &report.columns {
-            print!(" {:^w$}", short_label(col, cell_w).trim(), w = cell_w);
+            write!(out, " {:^w$}", short_label(col, cell_w).trim(), w = cell_w)?;
         }
-        println!();
+        writeln!(out)?;
 
         // Matrix rows (24-bit ANSI heatmap when stdout is a TTY and NO_COLOR is unset)
         let color = use_color();
         for (i, row_name) in report.columns.iter().enumerate() {
             if color {
-                print!("{} ", short_label(row_name, label_w).bold());
+                write!(out, "{} ", short_label(row_name, label_w).bold())?;
             } else {
-                print!("{} ", short_label(row_name, label_w));
+                write!(out, "{} ", short_label(row_name, label_w))?;
             }
             for cell in report.matrix[i].iter().take(report.columns.len()) {
                 match *cell {
@@ -594,31 +629,33 @@ pub fn print_corr(report: &CorrReport, show_top_only: bool) {
                         let txt = format!("{v:+.2}");
                         if color {
                             let (cr, cg, cb) = corr_rgb(v);
-                            print!(
+                            write!(
+                                out,
                                 " \x1b[48;2;{cr};{cg};{cb}m\x1b[38;2;255;255;255m {txt:>5} \x1b[0m"
-                            );
+                            )?;
                         } else {
-                            print!("  {txt:>5} ");
+                            write!(out, "  {txt:>5} ")?;
                         }
                     }
                     None => {
-                        print!(" {:^w$}", "-", w = cell_w);
+                        write!(out, " {:^w$}", "-", w = cell_w)?;
                     }
                 }
             }
-            println!();
+            writeln!(out)?;
         }
         if color {
-            println!();
-            println!(
+            writeln!(out)?;
+            writeln!(
+                out,
                 "  scale: \x1b[48;2;59;130;246m  -1.0 \x1b[0m \x1b[48;2;48;52;60m  0.0  \x1b[0m \x1b[48;2;229;67;67m  +1.0 \x1b[0m"
-            );
+            )?;
         }
     }
 
     if !report.top_pairs.is_empty() {
-        println!();
-        println!("{}", "Top Correlated Pairs".bold());
+        writeln!(out)?;
+        writeln!(out, "{}", "Top Correlated Pairs".bold())?;
         let mut table = Table::new();
         let stat_header = match report.method {
             dataslice_core::corr::CorrMethod::Pearson => "Pearson r",
@@ -636,12 +673,38 @@ pub fn print_corr(report: &CorrReport, show_top_only: bool) {
                 Cell::new(pair.n),
             ]);
         }
-        println!("{table}");
+        writeln!(out, "{table}")?;
     }
+    Ok(())
 }
 
-pub fn print_check(report: &CheckReport) {
-    println!(
+pub fn print_provenance(prov: &Provenance) -> io::Result<()> {
+    let mut out = io::stdout();
+    writeln!(out)?;
+    writeln!(out, "{}", "Provenance".bold().cyan())?;
+    writeln!(
+        out,
+        "  run_id: {}  |  time: {}  |  tool: {} v{}  |  cmd: {}",
+        prov.run_id, prov.timestamp_utc, prov.tool_name, prov.tool_version, prov.command
+    )?;
+    for input in &prov.inputs {
+        writeln!(
+            out,
+            "  {}  {}  ({} | {} bytes)  sha256:{}",
+            input.role.bold(),
+            input.path,
+            input.format,
+            input.size_bytes,
+            input.sha256
+        )?;
+    }
+    Ok(())
+}
+
+pub fn print_check(report: &CheckReport) -> io::Result<()> {
+    let mut out = io::stdout();
+    writeln!(
+        out,
         "{} {}  [{} rows | {} passed | {} failed]",
         "dataslice check".bold().cyan(),
         report.path.bold(),
@@ -652,8 +715,8 @@ pub fn print_check(report: &CheckReport) {
         } else {
             report.failed_count.to_string()
         },
-    );
-    println!();
+    )?;
+    writeln!(out)?;
     let mut table = Table::new();
     table
         .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
@@ -672,5 +735,6 @@ pub fn print_check(report: &CheckReport) {
             Cell::new(&r.detail),
         ]);
     }
-    println!("{table}");
+    writeln!(out, "{table}")?;
+    Ok(())
 }

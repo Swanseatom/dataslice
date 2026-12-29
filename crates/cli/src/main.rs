@@ -2,9 +2,13 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use dataslice_core::corr::CorrMethod;
 use dataslice_core::profile::ProfileOptions;
+use dataslice_core::provenance::{
+    finalize_provenance, snapshot_inputs, write_manifest_for_snapshot, Provenance, RunSnapshot,
+};
+use serde::Serialize;
 
 mod fmt;
 mod html;
@@ -45,6 +49,120 @@ impl From<CorrMethodArg> for CorrMethod {
             CorrMethodArg::Spearman => Self::Spearman,
         }
     }
+}
+
+#[derive(Debug, Clone, Args, Default)]
+struct ProvenanceArgs {
+    /// Include SHA-256 provenance metadata (run ID, UTC timestamp, tool version, input hashes)
+    #[arg(long)]
+    provenance: bool,
+
+    /// Write standalone JSON provenance manifest to this path (implies --provenance)
+    #[arg(long)]
+    manifest: Option<PathBuf>,
+}
+
+impl ProvenanceArgs {
+    fn active(&self) -> bool {
+        self.provenance || self.manifest.is_some()
+    }
+}
+
+#[derive(Serialize)]
+struct ReportWithProvenance<'a, T: Serialize> {
+    #[serde(flatten)]
+    report: &'a T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provenance: Option<&'a Provenance>,
+}
+
+fn begin_snapshot(args: &ProvenanceArgs, inputs: &[(&str, &Path)]) -> Result<Option<RunSnapshot>> {
+    if !args.active() {
+        return Ok(None);
+    }
+    Ok(Some(snapshot_inputs(inputs)?))
+}
+
+fn finish_provenance(
+    args: &ProvenanceArgs,
+    command: &str,
+    snapshot: Option<RunSnapshot>,
+) -> Result<Option<Provenance>> {
+    let Some(snap) = snapshot else {
+        return Ok(None);
+    };
+    let prov = finalize_provenance(command, &snap)?;
+    if let Some(ref mp) = args.manifest {
+        write_manifest_for_snapshot(mp, &prov, &snap)?;
+    }
+    Ok(Some(prov))
+}
+
+fn serialize_json_with_provenance<T: Serialize>(
+    report: &T,
+    prov: Option<&Provenance>,
+) -> Result<String> {
+    let wrapped = ReportWithProvenance {
+        report,
+        provenance: prov,
+    };
+    Ok(serde_json::to_string_pretty(&wrapped)?)
+}
+
+/// Write bytes to stdout, swallowing `BrokenPipe` so CI exit codes always execute cleanly.
+fn write_stdout_ignore_broken_pipe(bytes: &[u8]) -> Result<()> {
+    let mut out = io::stdout();
+    match out.write_all(bytes) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn emit_report<T: Serialize>(
+    fmt: OutputFormat,
+    report: &T,
+    prov: Option<&Provenance>,
+    render_md: impl FnOnce(&T) -> String,
+    render_html: impl FnOnce(&T) -> String,
+    render_table: impl FnOnce(&T) -> io::Result<()>,
+) -> Result<()> {
+    match fmt {
+        OutputFormat::Json => {
+            let mut s = serialize_json_with_provenance(report, prov)?;
+            s.push('\n');
+            write_stdout_ignore_broken_pipe(s.as_bytes())?;
+        }
+        OutputFormat::Md => {
+            let mut s = render_md(report);
+            if let Some(p) = prov {
+                s.push_str(&markdown::provenance_md(p));
+            }
+            write_stdout_ignore_broken_pipe(s.as_bytes())?;
+        }
+        OutputFormat::Html => {
+            let mut s = render_html(report);
+            if let Some(p) = prov {
+                s = html::append_provenance_html(s, p);
+            }
+            write_stdout_ignore_broken_pipe(s.as_bytes())?;
+        }
+        OutputFormat::Table => {
+            let res = render_table(report).and_then(|()| {
+                if let Some(p) = prov {
+                    render::print_provenance(p)
+                } else {
+                    Ok(())
+                }
+            });
+            match res {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn should_stream(path: &Path, explicit_streaming: bool, threshold_mb: u64) -> bool {
@@ -100,6 +218,9 @@ enum Commands {
         /// Shorthand for --format json
         #[arg(long)]
         json: bool,
+
+        #[command(flatten)]
+        prov: ProvenanceArgs,
     },
 
     /// Interactive TUI dataset explorer with live histograms and tail quantiles
@@ -155,6 +276,9 @@ enum Commands {
         /// Shorthand for --format json
         #[arg(long)]
         json: bool,
+
+        #[command(flatten)]
+        prov: ProvenanceArgs,
     },
 
     /// Diagnose join health (fan-out, orphan keys, dtype/whitespace mismatches)
@@ -184,6 +308,9 @@ enum Commands {
         /// Shorthand for --format json
         #[arg(long)]
         json: bool,
+
+        #[command(flatten)]
+        prov: ProvenanceArgs,
     },
 
     /// Print a terminal correlation heatmap for numeric columns
@@ -206,6 +333,9 @@ enum Commands {
         /// Shorthand for --format json
         #[arg(long)]
         json: bool,
+
+        #[command(flatten)]
+        prov: ProvenanceArgs,
     },
 
     /// Validate a dataset against declarative JSON quality rules (CI-friendly exit code)
@@ -224,6 +354,9 @@ enum Commands {
         /// Shorthand for --format json
         #[arg(long)]
         json: bool,
+
+        #[command(flatten)]
+        prov: ProvenanceArgs,
     },
 
     /// Generate synthetic messy Parquet datasets for demos and benchmarks (no Python needed)
@@ -243,18 +376,6 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
-    let res = run();
-    if let Err(ref e) = res {
-        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
-            if io_err.kind() == std::io::ErrorKind::BrokenPipe {
-                return Ok(());
-            }
-        }
-    }
-    res
-}
-
-fn run() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
@@ -266,7 +387,9 @@ fn run() -> Result<()> {
             streaming_threshold_mb,
             format,
             json,
+            prov,
         } => {
+            let snap = begin_snapshot(&prov, &[("input", &file)])?;
             let use_streaming = should_stream(&file, streaming, streaming_threshold_mb);
             let report = dataslice_core::profile::profile_file_with_options(
                 &file,
@@ -276,18 +399,15 @@ fn run() -> Result<()> {
                     streaming: use_streaming,
                 },
             )?;
-            match format.resolve(json) {
-                OutputFormat::Json => {
-                    writeln!(io::stdout(), "{}", serde_json::to_string_pretty(&report)?)?;
-                }
-                OutputFormat::Md => {
-                    io::stdout().write_all(markdown::profile_md(&report).as_bytes())?
-                }
-                OutputFormat::Html => {
-                    io::stdout().write_all(html::profile_html(&report).as_bytes())?
-                }
-                OutputFormat::Table => render::print_profile(&report),
-            }
+            let provenance = finish_provenance(&prov, "profile", snap)?;
+            emit_report(
+                format.resolve(json),
+                &report,
+                provenance.as_ref(),
+                markdown::profile_md,
+                html::profile_html,
+                render::print_profile,
+            )?;
         }
         Commands::Explore {
             file,
@@ -316,28 +436,32 @@ fn run() -> Result<()> {
             tui: use_tui,
             format,
             json,
+            prov,
         } => {
+            if use_tui && prov.provenance && prov.manifest.is_none() {
+                anyhow::bail!(
+                    "--provenance is not supported in interactive --tui mode; use --manifest <PATH> to write a sidecar manifest"
+                );
+            }
+            let snap = begin_snapshot(&prov, &[("left", &left), ("right", &right)])?;
             let report = dataslice_core::diff::diff_files(
                 &left,
                 &right,
                 key.as_deref(),
                 date_col.as_deref(),
             )?;
+            let provenance = finish_provenance(&prov, "diff", snap)?;
             if use_tui {
                 tui::run_diff_tui(&report)?;
             } else {
-                match format.resolve(json) {
-                    OutputFormat::Json => {
-                        writeln!(io::stdout(), "{}", serde_json::to_string_pretty(&report)?)?;
-                    }
-                    OutputFormat::Md => {
-                        io::stdout().write_all(markdown::diff_md(&report).as_bytes())?
-                    }
-                    OutputFormat::Html => {
-                        io::stdout().write_all(html::diff_html(&report).as_bytes())?
-                    }
-                    OutputFormat::Table => render::print_diff(&report),
-                }
+                emit_report(
+                    format.resolve(json),
+                    &report,
+                    provenance.as_ref(),
+                    markdown::diff_md,
+                    html::diff_html,
+                    render::print_diff,
+                )?;
             }
 
             let mut failed = false;
@@ -373,20 +497,19 @@ fn run() -> Result<()> {
             fail_on_fanout,
             format,
             json,
+            prov,
         } => {
+            let snap = begin_snapshot(&prov, &[("left", &left), ("right", &right)])?;
             let report = dataslice_core::join::check_join(&left, &right, &on, date_col.as_deref())?;
-            match format.resolve(json) {
-                OutputFormat::Json => {
-                    writeln!(io::stdout(), "{}", serde_json::to_string_pretty(&report)?)?;
-                }
-                OutputFormat::Md => {
-                    io::stdout().write_all(markdown::join_md(&report).as_bytes())?
-                }
-                OutputFormat::Html => {
-                    io::stdout().write_all(html::join_html(&report).as_bytes())?
-                }
-                OutputFormat::Table => render::print_join_check(&report),
-            }
+            let provenance = finish_provenance(&prov, "join-check", snap)?;
+            emit_report(
+                format.resolve(json),
+                &report,
+                provenance.as_ref(),
+                markdown::join_md,
+                html::join_html,
+                render::print_join_check,
+            )?;
             if fail_on_fanout && report.has_fanout {
                 eprintln!(
                     "FAIL: join fan-out detected ({:+} rows | {:+.1}%).",
@@ -401,42 +524,40 @@ fn run() -> Result<()> {
             top,
             format,
             json,
+            prov,
         } => {
+            let snap = begin_snapshot(&prov, &[("input", &file)])?;
             let report =
                 dataslice_core::corr::correlate_file_with_method(&file, top, method.into())?;
-            match format.resolve(json) {
-                OutputFormat::Json => {
-                    writeln!(io::stdout(), "{}", serde_json::to_string_pretty(&report)?)?;
-                }
-                OutputFormat::Md => {
-                    io::stdout().write_all(markdown::corr_md(&report).as_bytes())?
-                }
-                OutputFormat::Html => {
-                    io::stdout().write_all(html::corr_html(&report).as_bytes())?
-                }
-                OutputFormat::Table => render::print_corr(&report, top.is_some()),
-            }
+            let provenance = finish_provenance(&prov, "corr", snap)?;
+            emit_report(
+                format.resolve(json),
+                &report,
+                provenance.as_ref(),
+                markdown::corr_md,
+                html::corr_html,
+                |r| render::print_corr(r, top.is_some()),
+            )?;
         }
         Commands::Check {
             file,
             rules,
             format,
             json,
+            prov,
         } => {
+            let snap = begin_snapshot(&prov, &[("input", &file), ("rules", &rules)])?;
             let ruleset = dataslice_core::check::load_rules(&rules)?;
             let report = dataslice_core::check::check_file(&file, &ruleset)?;
-            match format.resolve(json) {
-                OutputFormat::Json => {
-                    writeln!(io::stdout(), "{}", serde_json::to_string_pretty(&report)?)?;
-                }
-                OutputFormat::Md => {
-                    io::stdout().write_all(markdown::check_md(&report).as_bytes())?
-                }
-                OutputFormat::Html => {
-                    io::stdout().write_all(html::check_html(&report).as_bytes())?
-                }
-                OutputFormat::Table => render::print_check(&report),
-            }
+            let provenance = finish_provenance(&prov, "check", snap)?;
+            emit_report(
+                format.resolve(json),
+                &report,
+                provenance.as_ref(),
+                markdown::check_md,
+                html::check_html,
+                render::print_check,
+            )?;
             if !report.all_passed {
                 std::process::exit(1);
             }
@@ -454,4 +575,42 @@ fn run() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dataslice_core::provenance::FileProvenance;
+
+    #[test]
+    fn json_wrapper_preserves_field_order() {
+        #[derive(Serialize)]
+        struct Dummy {
+            z_first: i32,
+            a_second: i32,
+        }
+        let d = Dummy {
+            z_first: 1,
+            a_second: 2,
+        };
+        let prov = Provenance {
+            run_id: "r1".to_string(),
+            timestamp_utc: "2026-01-01T00:00:00Z".to_string(),
+            tool_name: "dataslice".to_string(),
+            tool_version: "0.1.1".to_string(),
+            command: "profile".to_string(),
+            inputs: vec![FileProvenance {
+                role: "input".to_string(),
+                path: "a.parquet".to_string(),
+                format: "parquet".to_string(),
+                size_bytes: 10,
+                sha256: "abc".to_string(),
+            }],
+        };
+        let out = serialize_json_with_provenance(&d, Some(&prov)).unwrap();
+        let z_pos = out.find("\"z_first\"").unwrap();
+        let a_pos = out.find("\"a_second\"").unwrap();
+        let p_pos = out.find("\"provenance\"").unwrap();
+        assert!(z_pos < a_pos && a_pos < p_pos);
+    }
 }

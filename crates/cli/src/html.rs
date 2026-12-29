@@ -4,6 +4,7 @@ use dataslice_core::corr::{CorrMethod, CorrReport};
 use dataslice_core::diff::DiffReport;
 use dataslice_core::join::JoinCheckReport;
 use dataslice_core::profile::{ColumnKind, ProfileReport};
+use dataslice_core::provenance::Provenance;
 
 fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -430,6 +431,41 @@ pub fn corr_html(report: &CorrReport) -> String {
     }
     b.push_str("</tbody></table>");
     wrap_page("dataslice corr", &b)
+}
+
+pub fn provenance_html_fragment(prov: &Provenance) -> String {
+    let mut b = format!(
+        "<h2>Provenance</h2><div class=\"meta\">Run ID: <code>{}</code> &middot; Timestamp: <code>{}</code> &middot; Tool: <code>{} v{}</code> &middot; Command: <code>{}</code></div>",
+        esc(&prov.run_id),
+        esc(&prov.timestamp_utc),
+        esc(&prov.tool_name),
+        esc(&prov.tool_version),
+        esc(&prov.command)
+    );
+    b.push_str("<table><thead><tr><th>Role</th><th>Path</th><th>Format</th><th class=\"num\">Bytes</th><th>SHA-256</th></tr></thead><tbody>");
+    for inp in &prov.inputs {
+        b.push_str(&format!(
+            "<tr><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td><td class=\"num\">{}</td><td><code>{}</code></td></tr>",
+            esc(&inp.role),
+            esc(&inp.path),
+            esc(&inp.format),
+            inp.size_bytes,
+            esc(&inp.sha256),
+        ));
+    }
+    b.push_str("</tbody></table>");
+    b
+}
+
+pub fn append_provenance_html(mut page: String, prov: &Provenance) -> String {
+    let frag = provenance_html_fragment(prov);
+    if let Some(pos) = page.rfind("</body>") {
+        page.insert_str(pos, &frag);
+        page
+    } else {
+        page.push_str(&frag);
+        page
+    }
 }
 
 pub fn check_html(report: &CheckReport) -> String {

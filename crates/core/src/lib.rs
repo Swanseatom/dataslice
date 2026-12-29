@@ -6,6 +6,7 @@ pub mod gen;
 pub mod io;
 pub mod join;
 pub mod profile;
+pub mod provenance;
 pub mod stats;
 
 #[derive(Debug, thiserror::Error)]

@@ -4,6 +4,7 @@ use dataslice_core::corr::{CorrMethod, CorrReport};
 use dataslice_core::diff::DiffReport;
 use dataslice_core::join::JoinCheckReport;
 use dataslice_core::profile::{ColumnKind, ProfileReport};
+use dataslice_core::provenance::Provenance;
 
 /// Escape plain text placed inside a Markdown table cell.
 fn md_cell(s: &str) -> String {
@@ -408,6 +409,28 @@ pub fn corr_md(report: &CorrReport) -> String {
             md_code(&p.col_b),
             p.r,
             p.n
+        ));
+    }
+    out
+}
+
+pub fn provenance_md(prov: &Provenance) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "\n### Provenance\n- **Run ID:** {} | **Timestamp:** {} | **Tool:** {} | **Command:** {}\n\n| Role | Path | Format | Bytes | SHA-256 |\n| :--- | :--- | :--- | ---: | :--- |\n",
+        md_code(&prov.run_id),
+        md_code(&prov.timestamp_utc),
+        md_code(&format!("{} v{}", prov.tool_name, prov.tool_version)),
+        md_code(&prov.command)
+    ));
+    for inp in &prov.inputs {
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} |\n",
+            md_code(&inp.role),
+            md_code(&inp.path),
+            md_code(&inp.format),
+            inp.size_bytes,
+            md_code(&inp.sha256),
         ));
     }
     out
