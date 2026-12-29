@@ -13,7 +13,8 @@ Built directly on Apache Arrow (`arrow` + `parquet`) so you can sanity-check a m
 | `dataslice diff <v1> <v2>` | Schema drift, `rayon`-parallelized numeric drift (PSI, exact KS, IQR-relative scale shifts, null shifts, total finite-loss detection), category drift, `--date-col` coverage drift, `--key` historical restatements, and `--tui` drill-down |
 | `dataslice join-check <left> <right> --on <col>` | Key dtype mismatches, null/whitespace keys, duplicate keys & max multiplicity, saturating `u128`/`i128` SQL left-join fan-out forecast, orphan key sample, and optional `--date-col` window overlap |
 | `dataslice corr <file>` | Zero-row-storage streaming Pearson (`O(K²)` `PairWelford`) or single-pass pre-ranked Spearman (`--method spearman`) rendered as a 24-bit ANSI heatmap (`NO_COLOR`-aware) |
-| `dataslice check <file> --rules <rules.json>` | Declarative CI quality gates (`max_null_pct`, `min`, `max`, `allowed_values`, `unique`) with strict JSON validation (`deny_unknown_fields`) and non-zero exit codes |
+| `dataslice check <file> --rules <rules.json>` | Declarative CI quality gates (`max_null_pct`, `min`, `max`, `allowed_values`, `unique`) with DQ dimensions, severities, rationales, `--fail-on-severity`, and strict JSON validation (`deny_unknown_fields`) |
+| `dataslice evidence <file> --rules <rules.json> --out <dir>` | Self-contained validation dossier (`report.html`, `report.md`, `report.json`, and `manifest.json`) bundling `check`, `profile`, optional `--baseline` `diff`, and SHA-256 input/output checksums |
 | `dataslice gen` | Pure-Rust, deterministic, 64K-row streaming Parquet generator (`trades_v1.parquet`, `trades_v2.parquet`, `counterparties.parquet` — no Python needed) |
 
 ## Output Formats & CI Gates
@@ -23,7 +24,8 @@ Every analytical command supports `--format table|json|md|html` (plus `--json` s
 - **CI exit codes:**
   - `diff --fail-on-schema-change --fail-on-psi 0.25` (also fails if a numeric column loses 100% of finite values)
   - `join-check --fail-on-fanout`
-  - `check --rules rules.json`
+  - `check --rules rules.json [--fail-on-severity <level>]`
+  - `evidence --rules rules.json --out <dir> [--fail-on-severity <level>]`
 
 ## Benchmarks (1,000,000 rows)
 
@@ -89,14 +91,65 @@ cargo build --release
 
 ```json
 {
+  "name": "Example Credit DQ Rules",
+  "version": "1.0",
+  "description": "Optional ruleset header metadata",
   "rules": [
-    { "column": "trade_id", "unique": true, "max_null_pct": 0.0 },
-    { "column": "currency", "allowed_values": ["USD", "EUR", "GBP", "JPY"] },
-    { "column": "lgd", "max_null_pct": 2.0, "min": 0.0, "max": 1.0 },
-    { "column": "maturity_years", "min": 0.0 }
+    {
+      "column": "trade_id",
+      "unique": true,
+      "max_null_pct": 0.0,
+      "dimension": "uniqueness",
+      "severity": "critical",
+      "rationale": "Primary trade identifier must be populated and unique."
+    },
+    {
+      "column": "currency",
+      "allowed_values": ["USD", "EUR", "GBP", "JPY"],
+      "dimension": "validity",
+      "severity": "high"
+    },
+    {
+      "column": "lgd",
+      "max_null_pct": 2.0,
+      "min": 0.0,
+      "max": 1.0,
+      "dimension": "accuracy",
+      "severity": "high"
+    },
+    {
+      "column": "maturity_years",
+      "min": 0.0,
+      "dimension": "validity",
+      "severity": "medium"
+    }
   ]
 }
 ```
+
+Optional fields on each rule:
+- `dimension`: `completeness`, `validity`, `accuracy`, `consistency`, `uniqueness`, `timeliness`, or `stability` (inferred from the check kind when omitted).
+- `severity`: `low`, `medium`, `high` (default), or `critical`. Use `--fail-on-severity <level>` on `check` or `evidence` to allow lower-severity checks as advisory without failing CI.
+- `rationale`: free-text explanation rendered for reviewers.
+
+*(Note: multiple checks in a single rule entry share its `dimension`, `severity`, and `rationale`; add separate entries for the same column when checks need different metadata.)*
+
+### DQ Evidence Packs & Provenance
+
+Add `--provenance` (or `--manifest <path.json>`) to `profile`, `diff`, `join-check`, `corr`, or `check` to attach streaming SHA-256 checksums, `run_id`, UTC timestamp, and tool version.
+
+To export a self-contained validation dossier (`report.html`, `report.md`, `report.json`, and `manifest.json` containing SHA-256 checksums of both **inputs** and **generated outputs**):
+
+```bash
+./target/release/dataslice evidence fixtures/sample/trades_v2.parquet \
+  --rules rules/credit_irb_template.json \
+  --baseline fixtures/sample/trades_v1.parquet \
+  --key trade_id \
+  --date-col as_of_date \
+  --out ./evidence_out
+```
+
+> **Scope note:** `dataslice` produces deterministic, reproducible technical DQ evidence aligned with common *BCBS 239* / *ECB EGIM* / *PRA SS1/23* dimensions. It does **not** constitute legal compliance certification, and thresholds in `rules/credit_irb_template.json` are illustrative examples only.
 
 ### TUI Keybindings
 

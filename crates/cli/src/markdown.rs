@@ -434,9 +434,13 @@ pub fn corr_md(report: &CorrReport) -> String {
 }
 
 pub fn provenance_md(prov: &Provenance) -> String {
+    provenance_md_with_heading(prov, "### Provenance")
+}
+
+pub fn provenance_md_with_heading(prov: &Provenance, heading: &str) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "\n### Provenance\n- **Run ID:** {} | **Timestamp:** {} | **Tool:** {} | **Command:** {}\n\n| Role | Path | Format | Bytes | SHA-256 |\n| :--- | :--- | :--- | ---: | :--- |\n",
+        "\n{heading}\n\n- **Run ID:** {} | **Timestamp:** {} | **Tool:** {} | **Command:** {}\n\n| Role | Path | Format | Bytes | SHA-256 |\n| :--- | :--- | :--- | ---: | :--- |\n",
         md_code(&prov.run_id),
         md_code(&prov.timestamp_utc),
         md_code(&format!("{} v{}", prov.tool_name, prov.tool_version)),

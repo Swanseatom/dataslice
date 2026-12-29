@@ -1,0 +1,93 @@
+{
+  "name": "Credit IRB Template Ruleset",
+  "version": "1.0",
+  "description": "Illustrative technical DQ rule pack aligned with common BCBS 239 / ECB EGIM / PRA SS1/23 dimensions. Targets the schema produced by `dataslice gen`. Thresholds are examples only and must be calibrated to your portfolio and governance policy.",
+  "rules": [
+    {
+      "column": "trade_id",
+      "max_null_pct": 0.0,
+      "dimension": "completeness",
+      "severity": "critical",
+      "rationale": "Primary trade identifier must be populated across all reporting rows."
+    },
+    {
+      "column": "trade_id",
+      "unique": true,
+      "dimension": "uniqueness",
+      "severity": "critical",
+      "rationale": "Primary trade identifier must be unique across reporting rows."
+    },
+    {
+      "column": "counterparty_id",
+      "max_null_pct": 0.0,
+      "dimension": "completeness",
+      "severity": "critical",
+      "rationale": "Every exposure must link to an identifiable counterparty."
+    },
+    {
+      "column": "as_of_date",
+      "max_null_pct": 0.0,
+      "dimension": "timeliness",
+      "severity": "critical",
+      "rationale": "Reporting reference date must be present for every record."
+    },
+    {
+      "column": "segment",
+      "allowed_values": ["CORP", "RETAIL", "SOV", "BANK"],
+      "dimension": "validity",
+      "severity": "high",
+      "rationale": "Portfolio segment codes must match approved internal exposure classes."
+    },
+    {
+      "column": "currency",
+      "allowed_values": ["USD", "EUR", "GBP", "JPY"],
+      "dimension": "validity",
+      "severity": "high",
+      "rationale": "ISO currency codes must match expected values without whitespace or casing drift."
+    },
+    {
+      "column": "ead",
+      "min": 0.0,
+      "dimension": "accuracy",
+      "severity": "critical",
+      "rationale": "Exposure at Default (EAD) must be finite and non-negative."
+    },
+    {
+      "column": "lgd",
+      "max_null_pct": 1.0,
+      "dimension": "completeness",
+      "severity": "high",
+      "rationale": "Missing Loss Given Default (LGD) values must stay within tolerable reporting thresholds."
+    },
+    {
+      "column": "lgd",
+      "min": 0.0,
+      "max": 1.0,
+      "dimension": "accuracy",
+      "severity": "critical",
+      "rationale": "LGD must be a valid finite proportion in [0, 1]."
+    },
+    {
+      "column": "credit_spread",
+      "min": 0.0,
+      "dimension": "accuracy",
+      "severity": "medium",
+      "rationale": "Credit spread is expected to be finite and non-negative."
+    },
+    {
+      "column": "maturity_years",
+      "min": 0.0,
+      "max": 100.0,
+      "dimension": "validity",
+      "severity": "high",
+      "rationale": "Residual maturity must be finite and within plausible bounds (catches sentinel values such as -999)."
+    },
+    {
+      "column": "pnl_10d",
+      "max_null_pct": 0.0,
+      "dimension": "completeness",
+      "severity": "high",
+      "rationale": "10-day P&L observations must be fully populated for backtesting and tail analysis."
+    }
+  ]
+}

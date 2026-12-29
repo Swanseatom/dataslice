@@ -56,7 +56,12 @@ pub struct RunSnapshot {
 }
 
 fn capture_input(role: &str, path: &Path) -> Result<InputSnapshot> {
-    let meta = fs::metadata(path)?;
+    let meta = fs::metadata(path).map_err(|e| {
+        Error::Io(io::Error::new(
+            e.kind(),
+            format!("{role} '{}': {e}", path.display()),
+        ))
+    })?;
     #[cfg(unix)]
     let dev_ino = {
         use std::os::unix::fs::MetadataExt;
@@ -318,13 +323,16 @@ pub fn write_manifest(path: &Path, provenance: &Provenance) -> Result<()> {
     write_manifest_checked(path, provenance, &refs)
 }
 
-/// Write a `Provenance` manifest atomically, comparing the destination against the
-/// stable input identities (`dev_ino` on Unix) captured in `snapshot` before analysis.
-pub fn write_manifest_for_snapshot(
-    path: &Path,
-    provenance: &Provenance,
-    snapshot: &RunSnapshot,
-) -> Result<()> {
+/// Compute the lowercase hex SHA-256 digest of an in-memory byte slice.
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    to_hex_lower(&hasher.finalize())
+}
+
+/// Atomically write arbitrary `bytes` to `path`, refusing to overwrite any input file
+/// captured in `snapshot` (using a pinned `O_DIRECTORY` handle on Unix).
+pub fn write_bytes_for_snapshot(path: &Path, bytes: &[u8], snapshot: &RunSnapshot) -> Result<()> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => {
             fs::create_dir_all(p)?;
@@ -333,29 +341,212 @@ pub fn write_manifest_for_snapshot(
         _ => Path::new("."),
     };
 
-    let mut json = serde_json::to_string_pretty(provenance)?;
-    json.push('\n');
-
     let pid = std::process::id();
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
         ".{}.dataslice-{pid}-{seq}.tmp",
         path.file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("manifest")
+            .unwrap_or("output")
     );
 
     #[cfg(unix)]
     {
         let ids: Vec<(u64, u64)> = snapshot.inputs.iter().map(|i| i.dev_ino).collect();
-        unix_write_manifest_at(parent, path, &tmp_name, json.as_bytes(), &ids)
+        unix_write_manifest_at(parent, path, &tmp_name, bytes, &ids)
     }
 
     #[cfg(not(unix))]
     {
         let refs: Vec<&Path> = snapshot.inputs.iter().map(|i| i.path.as_path()).collect();
-        write_manifest_non_unix(parent, path, &tmp_name, json.as_bytes(), &refs)
+        write_manifest_non_unix(parent, path, &tmp_name, bytes, &refs)
     }
+}
+
+/// Pre-validate that `dir` is non-empty, exists (or can be created as a directory), and
+/// none of `filenames` currently resolves to an input file captured in `snapshot`.
+pub fn validate_out_dir_for_snapshot(
+    dir: &Path,
+    filenames: &[&str],
+    snapshot: &RunSnapshot,
+) -> Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "output directory path must not be empty",
+        )));
+    }
+    fs::create_dir_all(dir)?;
+
+    #[cfg(unix)]
+    {
+        let ids: Vec<(u64, u64)> = snapshot.inputs.iter().map(|i| i.dev_ino).collect();
+        let dir_fd = open_pinned_dir(dir)?;
+        for &name in filenames {
+            let c_dest = to_cstring(name.as_bytes(), "invalid file name")?;
+            check_not_input_at(dir_fd.0, &c_dest, &dir.join(name), &ids)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let refs: Vec<&Path> = snapshot.inputs.iter().map(|i| i.path.as_path()).collect();
+        for &name in filenames {
+            let dest = dir.join(name);
+            for &inp in &refs {
+                if same_file(&dest, inp) {
+                    return Err(Error::InvalidRule(format!(
+                        "output path '{}' must not overwrite input file '{}'",
+                        dest.display(),
+                        inp.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Atomically write multiple named files into `dir` using a single pinned `O_DIRECTORY`
+/// handle on Unix. Pre-validates *all* target filenames against `snapshot.inputs` before
+/// creating any temp file, writes & syncs all temp files, and only then renames them into
+/// place (preventing torn dossiers if a later filename collides with an input).
+pub fn write_files_in_dir_for_snapshot(
+    dir: &Path,
+    files: &[(&str, &[u8])],
+    snapshot: &RunSnapshot,
+) -> Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Err(Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "output directory path must not be empty",
+        )));
+    }
+    fs::create_dir_all(dir)?;
+
+    let pid = std::process::id();
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::FromRawFd;
+
+        let ids: Vec<(u64, u64)> = snapshot.inputs.iter().map(|i| i.dev_ino).collect();
+        let dir_fd = open_pinned_dir(dir)?;
+
+        let mut prepared = Vec::with_capacity(files.len());
+        for (idx, &(name, bytes)) in files.iter().enumerate() {
+            let c_dest = to_cstring(name.as_bytes(), "invalid file name")?;
+            check_not_input_at(dir_fd.0, &c_dest, &dir.join(name), &ids)?;
+            let tmp_name = format!(".{name}.dataslice-{pid}-{seq}-{idx}.tmp");
+            let c_tmp = to_cstring(tmp_name.as_bytes(), "invalid temp name")?;
+            prepared.push((c_dest, c_tmp, bytes));
+        }
+
+        let mut created_tmps: Vec<std::ffi::CString> = Vec::with_capacity(prepared.len());
+        for (c_dest, c_tmp, bytes) in &prepared {
+            let raw_tmp = unsafe {
+                libc::openat(
+                    dir_fd.0,
+                    c_tmp.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                    0o666 as libc::c_uint,
+                )
+            };
+            if raw_tmp < 0 {
+                let err = io::Error::last_os_error();
+                for prev in &created_tmps {
+                    unsafe {
+                        libc::unlinkat(dir_fd.0, prev.as_ptr(), 0);
+                    }
+                }
+                return Err(Error::Io(err));
+            }
+            created_tmps.push(c_tmp.clone());
+            let mut tmp = unsafe { File::from_raw_fd(raw_tmp) };
+            if let Err(e) = tmp.write_all(bytes).and_then(|()| tmp.sync_all()) {
+                drop(tmp);
+                for prev in &created_tmps {
+                    unsafe {
+                        libc::unlinkat(dir_fd.0, prev.as_ptr(), 0);
+                    }
+                }
+                return Err(Error::Io(e));
+            }
+            drop(tmp);
+            let _ = c_dest;
+        }
+
+        for (idx, (c_dest, c_tmp, _)) in prepared.iter().enumerate() {
+            if unsafe { libc::renameat(dir_fd.0, c_tmp.as_ptr(), dir_fd.0, c_dest.as_ptr()) } < 0 {
+                let err = io::Error::last_os_error();
+                for (_, rem_tmp, _) in &prepared[idx..] {
+                    unsafe {
+                        libc::unlinkat(dir_fd.0, rem_tmp.as_ptr(), 0);
+                    }
+                }
+                return Err(Error::Io(err));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let refs: Vec<&Path> = snapshot.inputs.iter().map(|i| i.path.as_path()).collect();
+        for &(name, _) in files {
+            let dest = dir.join(name);
+            for &inp in &refs {
+                if same_file(&dest, inp) {
+                    return Err(Error::InvalidRule(format!(
+                        "output path '{}' must not overwrite input file '{}'",
+                        dest.display(),
+                        inp.display()
+                    )));
+                }
+            }
+        }
+        let mut staged = Vec::with_capacity(files.len());
+        for (idx, &(name, bytes)) in files.iter().enumerate() {
+            let tmp_path = dir.join(format!(".{name}.dataslice-{pid}-{seq}-{idx}.tmp"));
+            let mut tmp = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            if let Err(e) = tmp.write_all(bytes).and_then(|()| tmp.sync_all()) {
+                drop(tmp);
+                let _ = fs::remove_file(&tmp_path);
+                for (prev, _) in &staged {
+                    let _ = fs::remove_file(prev);
+                }
+                return Err(Error::Io(e));
+            }
+            drop(tmp);
+            staged.push((tmp_path, dir.join(name)));
+        }
+        for (idx, (tmp_path, dest)) in staged.iter().enumerate() {
+            if let Err(e) = fs::rename(tmp_path, dest) {
+                for (rem_tmp, _) in &staged[idx..] {
+                    let _ = fs::remove_file(rem_tmp);
+                }
+                return Err(Error::Io(e));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Write a `Provenance` manifest atomically, comparing the destination against the
+/// stable input identities (`dev_ino` on Unix) captured in `snapshot` before analysis.
+pub fn write_manifest_for_snapshot(
+    path: &Path,
+    provenance: &Provenance,
+    snapshot: &RunSnapshot,
+) -> Result<()> {
+    let mut json = serde_json::to_string_pretty(provenance)?;
+    json.push('\n');
+    write_bytes_for_snapshot(path, json.as_bytes(), snapshot)
 }
 
 /// Write a `Provenance` manifest atomically via an exclusively created sibling temp file
@@ -417,7 +608,7 @@ fn write_manifest_non_unix(
     for &inp in input_paths {
         if same_file(path, inp) {
             return Err(Error::InvalidRule(format!(
-                "manifest output path '{}' must not overwrite input file '{}'",
+                "output path '{}' must not overwrite input file '{}'",
                 path.display(),
                 inp.display()
             )));
@@ -444,52 +635,27 @@ fn write_manifest_non_unix(
 }
 
 #[cfg(unix)]
-fn unix_write_manifest_at(
-    parent: &Path,
-    dest_path: &Path,
-    tmp_name: &str,
-    bytes: &[u8],
-    input_dev_inos: &[(u64, u64)],
-) -> Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::FromRawFd;
+struct DirFd(libc::c_int);
 
-    struct DirFd(libc::c_int);
-    impl Drop for DirFd {
-        fn drop(&mut self) {
-            unsafe {
-                libc::close(self.0);
-            }
+#[cfg(unix)]
+impl Drop for DirFd {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.0);
         }
     }
+}
 
-    let file_name = dest_path.file_name().ok_or_else(|| {
-        Error::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("manifest path '{}' has no file name", dest_path.display()),
-        ))
-    })?;
+#[cfg(unix)]
+fn to_cstring(bytes: &[u8], msg: &str) -> Result<std::ffi::CString> {
+    std::ffi::CString::new(bytes)
+        .map_err(|_| Error::Io(io::Error::new(io::ErrorKind::InvalidInput, msg)))
+}
 
-    let c_parent = CString::new(parent.as_os_str().as_bytes()).map_err(|_| {
-        Error::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid parent path",
-        ))
-    })?;
-    let c_dest = CString::new(file_name.as_bytes()).map_err(|_| {
-        Error::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid file name",
-        ))
-    })?;
-    let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| {
-        Error::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid temp name",
-        ))
-    })?;
-
+#[cfg(unix)]
+fn open_pinned_dir(parent: &Path) -> Result<DirFd> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_parent = to_cstring(parent.as_os_str().as_bytes(), "invalid parent path")?;
     let raw_dir = unsafe {
         libc::open(
             c_parent.as_ptr(),
@@ -499,15 +665,23 @@ fn unix_write_manifest_at(
     if raw_dir < 0 {
         return Err(Error::Io(io::Error::last_os_error()));
     }
-    let dir_fd = DirFd(raw_dir);
+    Ok(DirFd(raw_dir))
+}
 
+#[cfg(unix)]
+fn check_not_input_at(
+    dir_fd: libc::c_int,
+    c_dest: &std::ffi::CString,
+    dest_path: &Path,
+    input_dev_inos: &[(u64, u64)],
+) -> Result<()> {
     let mut dest_stat: libc::stat = unsafe { std::mem::zeroed() };
-    let dest_exists = unsafe { libc::fstatat(dir_fd.0, c_dest.as_ptr(), &mut dest_stat, 0) } == 0;
+    let dest_exists = unsafe { libc::fstatat(dir_fd, c_dest.as_ptr(), &mut dest_stat, 0) } == 0;
 
     let mut dest_lstat: libc::stat = unsafe { std::mem::zeroed() };
     let dest_lexists = unsafe {
         libc::fstatat(
-            dir_fd.0,
+            dir_fd,
             c_dest.as_ptr(),
             &mut dest_lstat,
             libc::AT_SYMLINK_NOFOLLOW,
@@ -524,11 +698,36 @@ fn unix_write_manifest_at(
             && dest_lstat.st_ino as u64 == inp_ino;
         if matches_followed || matches_link {
             return Err(Error::InvalidRule(format!(
-                "manifest output path '{}' must not overwrite an input file",
+                "output path '{}' must not overwrite an input file",
                 dest_path.display()
             )));
         }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unix_write_manifest_at(
+    parent: &Path,
+    dest_path: &Path,
+    tmp_name: &str,
+    bytes: &[u8],
+    input_dev_inos: &[(u64, u64)],
+) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+
+    let file_name = dest_path.file_name().ok_or_else(|| {
+        Error::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("output path '{}' has no file name", dest_path.display()),
+        ))
+    })?;
+
+    let c_dest = to_cstring(file_name.as_bytes(), "invalid file name")?;
+    let c_tmp = to_cstring(tmp_name.as_bytes(), "invalid temp name")?;
+    let dir_fd = open_pinned_dir(parent)?;
+    check_not_input_at(dir_fd.0, &c_dest, dest_path, input_dev_inos)?;
 
     let raw_tmp = unsafe {
         libc::openat(

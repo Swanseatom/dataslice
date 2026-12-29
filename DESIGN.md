@@ -18,12 +18,14 @@
   - `diff`: schema drift, `rayon`-parallelized numeric drift (PSI, KS, scale shift, null shift, total finite-loss flag), category drift (`MAX_CATEGORICAL_DISTINCT = 1_001`), date coverage drift, and keyed historical restatement checks (exact `i128` ints, `EpochNs` timestamps, `Int ↔ Float` widening support, duplicate-key warnings, `ArrayFormatter` fallback).
   - `join`: parallel left/right scanning, key dtype mismatch, whitespace/null keys, saturating `u128`/`i128` SQL left-join fan-out forecast, `O(1)`-space top-5 orphan sample, and date window overlap.
   - `corr`: zero-row-storage streaming Pearson (`O(K²)` `PairWelford`) and single-pass pre-ranked Spearman (`Vec<f64>` with `NAN` sentinel, falling back to pairwise ranking only when missing values are present).
-  - `check`: declarative JSON quality rules (`max_null_pct`, `min`, `max`, `allowed_values`, `unique`) with `#[serde(deny_unknown_fields)]`, strict validation, non-finite float failures, and `ArrayFormatter` support.
+  - `check`: declarative JSON quality rules (`max_null_pct`, `min`, `max`, `allowed_values`, `unique`) with `#[serde(deny_unknown_fields)]`, DQ dimensions, severities, rationales, strict validation, non-finite float failures, and `ArrayFormatter` support.
+  - `provenance`: streaming SHA-256 input/output hashing (`sha2`), pre-analysis `RunSnapshot` TOCTOU verification, and Unix `O_DIRECTORY`-pinned atomic single/multi-file writers.
   - `gen`: deterministic, zero-dependency PRNG streaming `65_536`-row Arrow batches directly to Parquet (`O(BATCH_ROWS)` memory).
 
 - **`crates/cli` (`dataslice-cli`)** — thin frontend over `dataslice-core`:
   - `main`: `clap` derive CLI, auto-streaming threshold (`--streaming-threshold-mb`), CI exit codes, and `BrokenPipe`-safe stdout writes.
-  - `fmt`: shared compact numeric formatting.
+  - `fmt`: shared compact numeric formatting, version prefix normalization, non-empty string trimming, and terminal control-character sanitization.
+  - `evidence`: self-contained dossier export (`report.html`, `report.md`, `report.json`, `manifest.json`) with atomic multi-file directory writes and SHA-256 checksums.
   - `render`: `comfy-table` + `owo-colors` terminal output with `NO_COLOR`/non-TTY gating for the 24-bit ANSI correlation heatmap.
   - `markdown` & `html`: full section parity with proper CommonMark (`md_code` vs `md_cell`) and single-pass HTML escaping (`&#39;`).
   - `tui`: interactive `ratatui` explorer (`explore`) and drift drill-down (`diff --tui`) with `/` search, `l` log-scale histograms, sorting, `Ctrl+C`, and panic-safe `ratatui::init()`/`restore()`.
@@ -32,4 +34,9 @@
 - **Exact vs. approximate quantiles:** Exact sorting is used when numeric columns fit comfortably in memory (giving exact ES/CVaR). Above `--streaming-threshold-mb` (estimated from Parquet footer metadata without decoding pages), `dataslice` automatically switches to bounded-memory `t-digest` + one-pass moments.
 - **Sentinel detection:** Common numeric sentinels (`-999`, `-9999`, `999999`) and string placeholders (`""`, `"NA"`, `"N/A"`, `"null"`) are flagged as *hints*, never silently dropped.
 - **Scale/unit shift heuristic:** Median ratio is used only when `|p50| > 0.25 * IQR` on both sides, falling back to IQR ratio for zero-centered distributions so sample median noise doesn't cause false positives.
-- **CI strictness:** Quality gates (`check`, `--fail-on-psi`, `--fail-on-schema-change`, `--fail-on-fanout`) fail explicitly on unknown rule fields, non-finite floats, non-numeric bounds, and total finite-value loss.
+- **CI strictness:** Quality gates (`check`, `evidence`, `--fail-on-severity`, `--fail-on-psi`, `--fail-on-schema-change`, `--fail-on-fanout`) fail explicitly on unknown rule fields, non-finite floats, non-numeric bounds, and total finite-value loss.
+- **Provenance & Evidence Dossiers (`dataslice-core::provenance`, `dataslice evidence`):**
+  - Streaming `64 KiB`-buffered SHA-256 hashing (`sha2`) keeps memory constant on multi-GB inputs.
+  - Pre-analysis `RunSnapshot` (`size`, `mtime`, and Unix `(dev, ino)`) detects mid-run TOCTOU mutations before provenance finalizes, and Unix writes pin the destination directory handle (`O_DIRECTORY` + `fstatat` + `openat(..., O_CREAT | O_EXCL)` + `renameat`) so symlink swaps cannot overwrite analyzed inputs.
+  - `dataslice evidence` bundles `check` (with DQ dimension rollups, severities, and rationales), `profile`, optional `diff`, input/output SHA-256 checksums, and an explicit non-certification disclaimer into `report.html`, `report.md`, `report.json`, and `manifest.json`.
+  - No database, workflow server, or PDF renderer dependency — HTML dossiers print cleanly to PDF from any browser.
