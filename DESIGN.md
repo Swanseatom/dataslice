@@ -18,7 +18,7 @@
   - `diff`: schema drift, `rayon`-parallelized numeric drift (PSI, KS, scale shift, null shift, total finite-loss flag), category drift (`MAX_CATEGORICAL_DISTINCT = 1_001`), date coverage drift, and keyed historical restatement checks (exact `i128` ints, `EpochNs` timestamps, `Int ↔ Float` widening support, duplicate-key warnings, `ArrayFormatter` fallback).
   - `join`: parallel left/right scanning, key dtype mismatch, whitespace/null keys, saturating `u128`/`i128` SQL left-join fan-out forecast, `O(1)`-space top-5 orphan sample, and date window overlap.
   - `corr`: zero-row-storage streaming Pearson (`O(K²)` `PairWelford`) and single-pass pre-ranked Spearman (`Vec<f64>` with `NAN` sentinel, falling back to pairwise ranking only when missing values are present).
-  - `check`: declarative JSON quality rules (`max_null_pct`, `min`, `max`, `allowed_values`, `unique`) with `#[serde(deny_unknown_fields)]`, DQ dimensions, severities, rationales, strict validation, non-finite float failures, and `ArrayFormatter` support.
+  - `check`: declarative JSON quality rules (`max_null_pct`, `min`, `max`, `allowed_values`, `unique`, `no_whitespace`, `pattern` via linear-time `regex`, exact `i128`/int↔float/epoch-ns `lte_column` & `gte_column`, and `max_age_days` timeliness) with `#[serde(deny_unknown_fields)]`, DQ dimensions, severities, rationales, typed `DimensionStatus`, `infer_rules()`, strict validation, and non-finite float failures.
   - `provenance`: streaming SHA-256 input/output hashing (`sha2`), pre-analysis `RunSnapshot` TOCTOU verification, and Unix `O_DIRECTORY`-pinned atomic single/multi-file writers.
   - `gen`: deterministic, zero-dependency PRNG streaming `65_536`-row Arrow batches directly to Parquet (`O(BATCH_ROWS)` memory).
 

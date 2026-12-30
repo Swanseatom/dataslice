@@ -535,10 +535,13 @@ pub(crate) fn check_body_html(report: &CheckReport) -> String {
     if !report.dimensions.is_empty() {
         b.push_str("<h2>DQ Dimension Summary</h2><table><thead><tr><th>Dimension</th><th>Status</th><th class=\"num\">Passed</th><th class=\"num\">Failed</th></tr></thead><tbody>");
         for d in &report.dimensions {
-            let badge = if d.failed == 0 {
-                "<span class=\"badge pass\">PASS</span>"
-            } else {
-                "<span class=\"badge fail\">FAIL</span>"
+            let badge = match d.status {
+                dataslice_core::check::DimensionStatus::Pass => {
+                    "<span class=\"badge pass\">PASS</span>"
+                }
+                dataslice_core::check::DimensionStatus::Fail => {
+                    "<span class=\"badge fail\">FAIL</span>"
+                }
             };
             b.push_str(&format!(
                 "<tr><td>{}</td><td>{badge}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
@@ -588,7 +591,9 @@ pub(crate) fn check_body_html(report: &CheckReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dataslice_core::check::{DimensionSummary, DqDimension, RuleResult, Severity};
+    use dataslice_core::check::{
+        DimensionStatus, DimensionSummary, DqDimension, RuleResult, Severity,
+    };
 
     fn sample_report(
         name: Option<&str>,
@@ -610,13 +615,13 @@ mod tests {
                     dimension: DqDimension::Uniqueness,
                     passed: 1,
                     failed: 0,
-                    status: "PASS".to_string(),
+                    status: DimensionStatus::Pass,
                 },
                 DimensionSummary {
                     dimension: DqDimension::Validity,
                     passed: 0,
                     failed: 1,
-                    status: "FAIL".to_string(),
+                    status: DimensionStatus::Fail,
                 },
             ],
             results: vec![

@@ -223,6 +223,25 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Debug, clap::Subcommand)]
+enum RulesCommand {
+    /// Strictly validate a JSON ruleset without loading a dataset (CI-friendly exit code)
+    Validate {
+        /// Path to JSON rules file
+        rules: PathBuf,
+    },
+
+    /// Infer a draft annotated ruleset from a baseline Parquet or CSV dataset
+    Init {
+        /// Path to baseline Parquet or CSV file
+        file: PathBuf,
+
+        /// Output path for the generated draft JSON rules file
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Tail-aware column summary, sentinel hints, categoricals, and date coverage
@@ -400,6 +419,12 @@ enum Commands {
 
         #[command(flatten)]
         prov: ProvenanceArgs,
+    },
+
+    /// Validate or draft declarative JSON quality rulesets
+    Rules {
+        #[command(subcommand)]
+        action: RulesCommand,
     },
 
     /// Generate a self-contained DQ evidence dossier (HTML, Markdown, JSON, and SHA-256 manifest)
@@ -673,6 +698,35 @@ fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
+        Commands::Rules { action } => match action {
+            RulesCommand::Validate { rules } => {
+                let ruleset = dataslice_core::check::load_rules(&rules)?;
+                let name = fmt::non_empty(&ruleset.name).unwrap_or("(unnamed)");
+                let summary = format!(
+                    "Valid ruleset: {} ({} rule(s))\n",
+                    fmt::sanitize_term(name),
+                    ruleset.rules.len()
+                );
+                write_stdout_ignore_broken_pipe(summary.as_bytes())?;
+            }
+            RulesCommand::Init { file, out } => {
+                if out.as_os_str().is_empty() {
+                    anyhow::bail!("--out path must not be empty");
+                }
+                let snap = snapshot_inputs(&[("input", &file)])?;
+                let ruleset = dataslice_core::check::infer_rules(&file)?;
+                let mut json = serde_json::to_string_pretty(&ruleset)?;
+                json.push('\n');
+                dataslice_core::provenance::write_bytes_for_snapshot(&out, json.as_bytes(), &snap)?;
+                let out_disp = fmt::sanitize_term(&out.display().to_string());
+                let file_disp = fmt::sanitize_term(&file.display().to_string());
+                let summary = format!(
+                    "Draft ruleset written to {out_disp} ({} rule(s))\n  Next: review thresholds, then run:\n    dataslice rules validate {out_disp}\n    dataslice check {file_disp} --rules {out_disp}\n",
+                    ruleset.rules.len()
+                );
+                write_stdout_ignore_broken_pipe(summary.as_bytes())?;
+            }
+        },
         Commands::Evidence {
             file,
             rules,
@@ -996,5 +1050,20 @@ mod tests {
                 assert!(Cli::try_parse_from(bad_owned).is_err());
             }
         }
+    }
+
+    #[test]
+    fn parses_rules_subcommands() {
+        assert!(Cli::try_parse_from(["dataslice", "rules", "validate", "rules.json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "dataslice",
+            "rules",
+            "init",
+            "data.parquet",
+            "--out",
+            "draft.json"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["dataslice", "rules", "init", "data.parquet"]).is_err());
     }
 }

@@ -330,6 +330,17 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     to_hex_lower(&hasher.finalize())
 }
 
+/// Build a bounded-length sibling temp filename (<= 64 UTF-8 bytes of original name)
+/// to avoid `ENAMETOOLONG` near `NAME_MAX` even for multi-byte UTF-8 filenames.
+fn bounded_tmp_name(name: &str, pid: u32, seq: u64, suffix: &str) -> String {
+    let mut end = name.len().min(64);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &name[..end];
+    format!(".{prefix}.dataslice-{pid}-{seq}{suffix}.tmp")
+}
+
 /// Atomically write arbitrary `bytes` to `path`, refusing to overwrite any input file
 /// captured in `snapshot` (using a pinned `O_DIRECTORY` handle on Unix).
 pub fn write_bytes_for_snapshot(path: &Path, bytes: &[u8], snapshot: &RunSnapshot) -> Result<()> {
@@ -343,11 +354,13 @@ pub fn write_bytes_for_snapshot(path: &Path, bytes: &[u8], snapshot: &RunSnapsho
 
     let pid = std::process::id();
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.dataslice-{pid}-{seq}.tmp",
+    let tmp_name = bounded_tmp_name(
         path.file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("output")
+            .unwrap_or("output"),
+        pid,
+        seq,
+        "",
     );
 
     #[cfg(unix)]
@@ -439,7 +452,7 @@ pub fn write_files_in_dir_for_snapshot(
         for (idx, &(name, bytes)) in files.iter().enumerate() {
             let c_dest = to_cstring(name.as_bytes(), "invalid file name")?;
             check_not_input_at(dir_fd.0, &c_dest, &dir.join(name), &ids)?;
-            let tmp_name = format!(".{name}.dataslice-{pid}-{seq}-{idx}.tmp");
+            let tmp_name = bounded_tmp_name(name, pid, seq, &format!("-{idx}"));
             let c_tmp = to_cstring(tmp_name.as_bytes(), "invalid temp name")?;
             prepared.push((c_dest, c_tmp, bytes));
         }
@@ -509,7 +522,7 @@ pub fn write_files_in_dir_for_snapshot(
         }
         let mut staged = Vec::with_capacity(files.len());
         for (idx, &(name, bytes)) in files.iter().enumerate() {
-            let tmp_path = dir.join(format!(".{name}.dataslice-{pid}-{seq}-{idx}.tmp"));
+            let tmp_path = dir.join(bounded_tmp_name(name, pid, seq, &format!("-{idx}")));
             let mut tmp = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -573,11 +586,13 @@ pub fn write_manifest_checked(
 
     let pid = std::process::id();
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.dataslice-{pid}-{seq}.tmp",
+    let tmp_name = bounded_tmp_name(
         path.file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("manifest")
+            .unwrap_or("manifest"),
+        pid,
+        seq,
+        "",
     );
 
     #[cfg(unix)]
@@ -679,14 +694,24 @@ fn check_not_input_at(
     let dest_exists = unsafe { libc::fstatat(dir_fd, c_dest.as_ptr(), &mut dest_stat, 0) } == 0;
 
     let mut dest_lstat: libc::stat = unsafe { std::mem::zeroed() };
-    let dest_lexists = unsafe {
+    let dest_lexists = if unsafe {
         libc::fstatat(
             dir_fd,
             c_dest.as_ptr(),
             &mut dest_lstat,
             libc::AT_SYMLINK_NOFOLLOW,
         )
-    } == 0;
+    } == 0
+    {
+        true
+    } else {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            false
+        } else {
+            return Err(Error::Io(err));
+        }
+    };
 
     for &(inp_dev, inp_ino) in input_dev_inos {
         #[allow(clippy::unnecessary_cast)]
@@ -879,5 +904,21 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_tmp_name_caps_utf8_bytes_and_protects_input_overwrite() {
+        let emoji = "🦀".repeat(70); // 280 UTF-8 bytes
+        let tmp = bounded_tmp_name(&emoji, 12345, 7, "-0");
+        assert!(tmp.len() <= 132, "tmp name too long: {} bytes", tmp.len());
+        assert!(tmp.starts_with('.'));
+        assert!(tmp.ends_with(".tmp"));
+
+        let input = temp_path("write_bytes_guard.csv");
+        fs::write(&input, b"a,b\n1,2\n").unwrap();
+        let snap = snapshot_inputs(&[("input", &input)]).unwrap();
+        assert!(write_bytes_for_snapshot(&input, b"clobber", &snap).is_err());
+        assert_eq!(fs::read(&input).unwrap(), b"a,b\n1,2\n");
+        let _ = fs::remove_file(&input);
     }
 }

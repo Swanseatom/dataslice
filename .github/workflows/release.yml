@@ -69,6 +69,7 @@ jobs:
           mkdir -p "dist/${PKG}"
           cp "target/${{ matrix.target }}/release/dataslice" "dist/${PKG}/"
           cp README.md LICENSE "dist/${PKG}/"
+          cp -r rules "dist/${PKG}/"
           tar -C dist -czf "${PKG}.tar.gz" "${PKG}"
 
       - name: Package (Windows)
@@ -80,6 +81,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist/$pkg" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/dataslice.exe" "dist/$pkg/"
           Copy-Item "README.md", "LICENSE" "dist/$pkg/"
+          Copy-Item -Recurse "rules" "dist/$pkg/"
           Compress-Archive -Path "dist/$pkg" -DestinationPath "$pkg.zip" -Force
 
       - name: Upload artifact
