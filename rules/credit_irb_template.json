@@ -84,6 +84,17 @@
       "rationale": "Credit spread is expected to be finite and non-negative."
     },
     {
+      "column": "credit_spread",
+      "max": 0.25,
+      "when": {
+        "column": "segment",
+        "eq": "SOV"
+      },
+      "dimension": "accuracy",
+      "severity": "medium",
+      "rationale": "Illustrative sub-population plausibility bound for sovereign exposures."
+    },
+    {
       "column": "maturity_years",
       "min": 0.0,
       "max": 100.0,
