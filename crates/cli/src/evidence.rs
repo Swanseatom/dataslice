@@ -373,6 +373,32 @@ mod tests {
         assert!(md.contains("## dataslice corr"));
         assert!(md.contains("\n## Provenance\n"));
 
+        // Round-trip cryptographic verification of the generated dossier manifest
+        let verify_report = dataslice_core::provenance::verify_manifest(
+            &out_dir.join("manifest.json"),
+            &dataslice_core::provenance::VerifyOptions::default(),
+        )
+        .unwrap();
+        assert!(verify_report.all_verified);
+        assert_eq!(verify_report.verified_count, 7); // 4 inputs + 3 outputs
+
+        // Relocate dossier and delete original raw inputs -> --outputs-only verifies cleanly
+        let relocated = base.join("archived_dossier");
+        fs::rename(&out_dir, &relocated).unwrap();
+        fs::remove_dir_all(&fixtures_dir).unwrap();
+        for bdir in [None, Some(relocated.clone())] {
+            let rel_rep = dataslice_core::provenance::verify_manifest(
+                &relocated.join("manifest.json"),
+                &dataslice_core::provenance::VerifyOptions {
+                    base_dir: bdir,
+                    scope: dataslice_core::provenance::VerifyScope::OutputsOnly,
+                },
+            )
+            .unwrap();
+            assert!(rel_rep.all_verified);
+            assert_eq!(rel_rep.verified_count, 3);
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 

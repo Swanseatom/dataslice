@@ -4,7 +4,7 @@ use dataslice_core::corr::{CorrMethod, CorrReport};
 use dataslice_core::diff::DiffReport;
 use dataslice_core::join::JoinCheckReport;
 use dataslice_core::profile::{ColumnKind, ProfileReport};
-use dataslice_core::provenance::Provenance;
+use dataslice_core::provenance::{Provenance, VerifyReport};
 
 /// Escape plain text placed inside a Markdown table cell.
 fn md_cell(s: &str) -> String {
@@ -555,6 +555,36 @@ pub fn check_md(report: &CheckReport) -> String {
     out
 }
 
+pub fn verify_md(report: &VerifyReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "## dataslice verify: {}\n\n- **Scope:** `{}` | **Verified:** {} | **Failed:** {}\n- **Run ID:** {} | **Timestamp:** {} | **Tool:** {} | **Command:** {}\n\n| Status | Section | Role | Path | Detail |\n| :--- | :--- | :--- | :--- | :--- |\n",
+        md_code(&report.manifest_path),
+        report.scope.as_str(),
+        report.verified_count,
+        report.failed_count,
+        md_code(&report.run_id),
+        md_code(&report.timestamp_utc),
+        md_code(&format!(
+            "{} v{}",
+            report.tool_name,
+            fmt_version(&report.tool_version)
+        )),
+        md_code(&report.command),
+    ));
+    for a in &report.artifacts {
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} |\n",
+            a.status.as_str(),
+            a.section.as_str(),
+            md_code(&a.role),
+            md_code(&a.path),
+            md_cell(&a.detail),
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,5 +735,42 @@ mod tests {
         assert!(cmd.contains("``a`.parquet``"));
         assert!(cmd.contains("No correlated numeric column pairs."));
         assert!(!cmd.contains("| Column A |"));
+    }
+
+    #[test]
+    fn verify_md_escapes_hostile_fields() {
+        use dataslice_core::provenance::{
+            VerifiedArtifact, VerifyReport, VerifyScope, VerifySection, VerifyStatus,
+        };
+        let rep = VerifyReport {
+            manifest_path: "m`.json".to_string(),
+            run_id: "r|1".to_string(),
+            timestamp_utc: "2026-01-01".to_string(),
+            tool_name: "dataslice".to_string(),
+            tool_version: "0.3.0".to_string(),
+            command: "evidence".to_string(),
+            scope: VerifyScope::OutputsOnly,
+            verified_count: 1,
+            failed_count: 0,
+            all_verified: true,
+            artifacts: vec![VerifiedArtifact {
+                section: VerifySection::Output,
+                role: "report\\|<script>".to_string(),
+                path: "p`ath.md".to_string(),
+                resolved_path: "p`ath.md".to_string(),
+                format: "md".to_string(),
+                expected_size_bytes: 5,
+                actual_size_bytes: Some(5),
+                expected_sha256: "a".repeat(64),
+                actual_sha256: Some("a".repeat(64)),
+                status: VerifyStatus::Verified,
+                passed: true,
+                detail: "[x](javascript:alert(1))".to_string(),
+            }],
+        };
+        let md = verify_md(&rep);
+        assert!(md.contains("``m`.json``"));
+        assert!(md.contains("`report\\\\\\|<script>`"));
+        assert!(md.contains("\\[x\\](javascript:alert(1))"));
     }
 }

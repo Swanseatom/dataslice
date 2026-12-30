@@ -4,7 +4,7 @@ use dataslice_core::corr::{CorrMethod, CorrReport};
 use dataslice_core::diff::DiffReport;
 use dataslice_core::join::JoinCheckReport;
 use dataslice_core::profile::{ColumnKind, ProfileReport};
-use dataslice_core::provenance::Provenance;
+use dataslice_core::provenance::{Provenance, VerifyReport};
 
 pub(crate) fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -588,6 +588,38 @@ pub(crate) fn check_body_html(report: &CheckReport) -> String {
     b
 }
 
+pub fn verify_html(report: &VerifyReport) -> String {
+    let mut b = format!(
+        "<h1>dataslice verify: <code>{}</code></h1><div class=\"meta\">Scope: <code>{}</code> &middot; Verified: {} &middot; Failed: {}</div><div class=\"meta\">Run ID: <code>{}</code> &middot; Timestamp: <code>{}</code> &middot; Tool: <code>{} v{}</code> &middot; Command: <code>{}</code></div>",
+        esc(&report.manifest_path),
+        report.scope.as_str(),
+        report.verified_count,
+        report.failed_count,
+        esc(&report.run_id),
+        esc(&report.timestamp_utc),
+        esc(&report.tool_name),
+        esc(fmt_version(&report.tool_version)),
+        esc(&report.command),
+    );
+    b.push_str("<table><thead><tr><th>Status</th><th>Section</th><th>Role</th><th>Path</th><th>Detail</th></tr></thead><tbody>");
+    for a in &report.artifacts {
+        let badge = if a.passed {
+            format!("<span class=\"badge pass\">{}</span>", a.status.as_str())
+        } else {
+            format!("<span class=\"badge fail\">{}</span>", a.status.as_str())
+        };
+        b.push_str(&format!(
+            "<tr><td>{badge}</td><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td>{}</td></tr>",
+            a.section.as_str(),
+            esc(&a.role),
+            esc(&a.path),
+            esc(&a.detail),
+        ));
+    }
+    b.push_str("</tbody></table>");
+    wrap_page("dataslice verify", &b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,5 +706,42 @@ mod tests {
         assert!(!h_blank.contains("<strong></strong>"));
         assert!(!h_blank.contains("&mdash;"));
         assert!(!h_blank.contains("<th>Rationale</th>"));
+    }
+
+    #[test]
+    fn verify_html_escapes_hostile_fields() {
+        use dataslice_core::provenance::{
+            VerifiedArtifact, VerifyReport, VerifyScope, VerifySection, VerifyStatus,
+        };
+        let rep = VerifyReport {
+            manifest_path: "m<script>.json".to_string(),
+            run_id: "r&1".to_string(),
+            timestamp_utc: "2026-01-01".to_string(),
+            tool_name: "dataslice".to_string(),
+            tool_version: "0.3.0".to_string(),
+            command: "evidence".to_string(),
+            scope: VerifyScope::All,
+            verified_count: 0,
+            failed_count: 1,
+            all_verified: false,
+            artifacts: vec![VerifiedArtifact {
+                section: VerifySection::Output,
+                role: "rep<b>".to_string(),
+                path: "out\"1.html".to_string(),
+                resolved_path: "out\"1.html".to_string(),
+                format: "html".to_string(),
+                expected_size_bytes: 10,
+                actual_size_bytes: Some(12),
+                expected_sha256: "a".repeat(64),
+                actual_sha256: Some("b".repeat(64)),
+                status: VerifyStatus::SizeMismatch,
+                passed: false,
+                detail: "bad <img onerror=1>".to_string(),
+            }],
+        };
+        let h = verify_html(&rep);
+        assert!(!h.contains("<script>"));
+        assert!(!h.contains("<img onerror=1>"));
+        assert!(h.contains("SIZE_MISMATCH"));
     }
 }

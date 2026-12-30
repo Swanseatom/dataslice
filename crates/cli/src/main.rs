@@ -489,6 +489,32 @@ enum Commands {
         fail_on_severity: Option<SeverityArg>,
     },
 
+    /// Cryptographically verify SHA-256 checksums and file sizes in a provenance or evidence manifest
+    Verify {
+        /// Path to manifest.json (from --manifest or dataslice evidence)
+        manifest: PathBuf,
+
+        /// Optional base directory used to resolve relative paths recorded in the manifest
+        #[arg(long)]
+        base_dir: Option<PathBuf>,
+
+        /// Verify only the manifest's `inputs` entries
+        #[arg(long, conflicts_with = "outputs_only")]
+        inputs_only: bool,
+
+        /// Verify only the manifest's `outputs` entries (useful when raw data is archived separately)
+        #[arg(long, conflicts_with = "inputs_only")]
+        outputs_only: bool,
+
+        /// Output format (table, json, md, or html)
+        #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+        format: OutputFormat,
+
+        /// Shorthand for --format json
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Generate synthetic messy Parquet datasets for demos and benchmarks (no Python needed)
     Gen {
         /// Output directory for trades_v1.parquet, trades_v2.parquet, counterparties.parquet
@@ -782,6 +808,35 @@ fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
+        Commands::Verify {
+            manifest,
+            base_dir,
+            inputs_only,
+            outputs_only,
+            format,
+            json,
+        } => {
+            use dataslice_core::provenance::{verify_manifest, VerifyOptions, VerifyScope};
+            let scope = if inputs_only {
+                VerifyScope::InputsOnly
+            } else if outputs_only {
+                VerifyScope::OutputsOnly
+            } else {
+                VerifyScope::All
+            };
+            let report = verify_manifest(&manifest, &VerifyOptions { base_dir, scope })?;
+            emit_report(
+                format.resolve(json),
+                &report,
+                None,
+                markdown::verify_md,
+                html::verify_html,
+                render::print_verify,
+            )?;
+            if !report.all_verified {
+                std::process::exit(1);
+            }
+        }
         Commands::Gen { out, rows, seed } => {
             let report = dataslice_core::gen::generate_sample_datasets(&out, rows, seed)?;
             println!(
@@ -1065,5 +1120,23 @@ mod tests {
         ])
         .is_ok());
         assert!(Cli::try_parse_from(["dataslice", "rules", "init", "data.parquet"]).is_err());
+        assert!(Cli::try_parse_from(["dataslice", "verify", "manifest.json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "dataslice",
+            "verify",
+            "manifest.json",
+            "--outputs-only",
+            "--base-dir",
+            "./dossier"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "dataslice",
+            "verify",
+            "manifest.json",
+            "--inputs-only",
+            "--outputs-only"
+        ])
+        .is_err());
     }
 }
