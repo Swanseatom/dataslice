@@ -19,6 +19,7 @@ const SECS_PER_DAY: u64 = 86_400;
 static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct FileProvenance {
     pub role: String,
     pub path: String,
@@ -28,6 +29,7 @@ pub struct FileProvenance {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Provenance {
     pub run_id: String,
     pub timestamp_utc: String,
@@ -100,10 +102,61 @@ fn to_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+/// Open `path` without blocking on FIFOs/devices (`O_NONBLOCK` on Unix), verify on the
+/// opened descriptor (`fstat`) that it is a regular file, and clear `O_NONBLOCK`.
+fn open_regular_file(path: &Path) -> io::Result<(File, fs::Metadata)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "target is not a regular file",
+            ));
+        }
+        let fd = file.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((file, meta))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let pre = fs::metadata(path)?;
+        if !pre.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "target is not a regular file",
+            ));
+        }
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "target is not a regular file",
+            ));
+        }
+        Ok((file, meta))
+    }
+}
+
 /// Compute the lowercase hex SHA-256 digest and byte length of a file using constant memory,
 /// returning the opened file's post-read identity metadata for TOCTOU verification.
 fn sha256_file_checked(path: &Path) -> Result<(String, u64, InputSnapshot)> {
-    let mut file = File::open(path)?;
+    let (mut file, _open_meta) = open_regular_file(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; HASH_BUF_SIZE];
     let mut total_bytes = 0u64;
@@ -786,6 +839,547 @@ fn unix_write_manifest_at(
     Ok(())
 }
 
+/// Which manifest sections [`verify_manifest`] should validate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyScope {
+    #[default]
+    All,
+    InputsOnly,
+    OutputsOnly,
+}
+
+impl VerifyScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerifyScope::All => "all",
+            VerifyScope::InputsOnly => "inputs_only",
+            VerifyScope::OutputsOnly => "outputs_only",
+        }
+    }
+}
+
+/// Whether a verified artifact came from `inputs` or `outputs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifySection {
+    Input,
+    Output,
+}
+
+impl VerifySection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerifySection::Input => "input",
+            VerifySection::Output => "output",
+        }
+    }
+}
+
+/// Verification outcome for a single manifest artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum VerifyStatus {
+    Verified,
+    HashMismatch,
+    SizeMismatch,
+    Missing,
+    Error,
+}
+
+impl VerifyStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerifyStatus::Verified => "VERIFIED",
+            VerifyStatus::HashMismatch => "HASH_MISMATCH",
+            VerifyStatus::SizeMismatch => "SIZE_MISMATCH",
+            VerifyStatus::Missing => "MISSING",
+            VerifyStatus::Error => "ERROR",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VerifyOptions {
+    /// Optional base directory used to resolve relative artifact paths recorded in the manifest.
+    pub base_dir: Option<std::path::PathBuf>,
+    pub scope: VerifyScope,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifiedArtifact {
+    pub section: VerifySection,
+    pub role: String,
+    pub path: String,
+    pub resolved_path: String,
+    pub format: String,
+    pub expected_size_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_size_bytes: Option<u64>,
+    pub expected_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_sha256: Option<String>,
+    pub status: VerifyStatus,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifyReport {
+    pub manifest_path: String,
+    pub run_id: String,
+    pub timestamp_utc: String,
+    pub tool_name: String,
+    pub tool_version: String,
+    pub command: String,
+    pub scope: VerifyScope,
+    pub verified_count: usize,
+    pub failed_count: usize,
+    pub all_verified: bool,
+    pub artifacts: Vec<VerifiedArtifact>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ParsedManifest {
+    run_id: String,
+    timestamp_utc: String,
+    tool_name: String,
+    tool_version: String,
+    command: String,
+    inputs: Vec<FileProvenance>,
+    #[serde(default)]
+    outputs: Option<Vec<FileProvenance>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    disclaimer: Option<String>,
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn resolve_verify_path(
+    section: VerifySection,
+    raw_path: &Path,
+    manifest_dir: &Path,
+    base_dir: Option<&Path>,
+    scope: VerifyScope,
+) -> std::path::PathBuf {
+    match section {
+        VerifySection::Input => {
+            if raw_path.is_relative() {
+                match base_dir {
+                    Some(base) => base.join(raw_path),
+                    None => raw_path.to_path_buf(),
+                }
+            } else {
+                raw_path.to_path_buf()
+            }
+        }
+        VerifySection::Output => {
+            let Some(fname) = raw_path.file_name() else {
+                return raw_path.to_path_buf();
+            };
+            match base_dir {
+                None => manifest_dir.join(fname),
+                Some(base) => match scope {
+                    VerifyScope::OutputsOnly => base.join(fname),
+                    VerifyScope::All | VerifyScope::InputsOnly => {
+                        let sibling = manifest_dir.join(fname);
+                        if sibling.exists() {
+                            sibling
+                        } else {
+                            base.join(fname)
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+fn verify_one_entry(
+    section: VerifySection,
+    entry: &FileProvenance,
+    manifest_dir: &Path,
+    base_dir: Option<&Path>,
+    scope: VerifyScope,
+) -> VerifiedArtifact {
+    let raw_path = Path::new(&entry.path);
+    let resolved_buf = resolve_verify_path(section, raw_path, manifest_dir, base_dir, scope);
+    let resolved_str = resolved_buf.display().to_string();
+
+    if entry.path.contains('\u{FFFD}') {
+        return VerifiedArtifact {
+            section,
+            role: entry.role.clone(),
+            path: entry.path.clone(),
+            resolved_path: resolved_str,
+            format: entry.format.clone(),
+            expected_size_bytes: entry.size_bytes,
+            actual_size_bytes: None,
+            expected_sha256: entry.sha256.clone(),
+            actual_sha256: None,
+            status: VerifyStatus::Error,
+            passed: false,
+            detail: "manifest path contains lossy non-UTF-8 replacement characters".to_string(),
+        };
+    }
+
+    let (mut file, before_meta) = match open_regular_file(&resolved_buf) {
+        Ok(pair) => pair,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return VerifiedArtifact {
+                section,
+                role: entry.role.clone(),
+                path: entry.path.clone(),
+                resolved_path: resolved_str,
+                format: entry.format.clone(),
+                expected_size_bytes: entry.size_bytes,
+                actual_size_bytes: None,
+                expected_sha256: entry.sha256.clone(),
+                actual_sha256: None,
+                status: VerifyStatus::Missing,
+                passed: false,
+                detail: "file not found".to_string(),
+            };
+        }
+        Err(e) => {
+            return VerifiedArtifact {
+                section,
+                role: entry.role.clone(),
+                path: entry.path.clone(),
+                resolved_path: resolved_str,
+                format: entry.format.clone(),
+                expected_size_bytes: entry.size_bytes,
+                actual_size_bytes: None,
+                expected_sha256: entry.sha256.clone(),
+                actual_sha256: None,
+                status: VerifyStatus::Error,
+                passed: false,
+                detail: e.to_string(),
+            };
+        }
+    };
+
+    #[cfg(unix)]
+    let before_dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        (before_meta.dev(), before_meta.ino())
+    };
+    let before_size = before_meta.len();
+    let before_mtime = before_meta.modified().ok();
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; HASH_BUF_SIZE];
+    let mut actual_size = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                actual_size = actual_size.saturating_add(n as u64);
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return VerifiedArtifact {
+                    section,
+                    role: entry.role.clone(),
+                    path: entry.path.clone(),
+                    resolved_path: resolved_str,
+                    format: entry.format.clone(),
+                    expected_size_bytes: entry.size_bytes,
+                    actual_size_bytes: None,
+                    expected_sha256: entry.sha256.clone(),
+                    actual_sha256: None,
+                    status: VerifyStatus::Error,
+                    passed: false,
+                    detail: format!("read error: {e}"),
+                };
+            }
+        }
+    }
+    let actual_sha256 = to_hex_lower(hasher.finalize().as_slice());
+
+    let fd_meta = match file.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            return VerifiedArtifact {
+                section,
+                role: entry.role.clone(),
+                path: entry.path.clone(),
+                resolved_path: resolved_str,
+                format: entry.format.clone(),
+                expected_size_bytes: entry.size_bytes,
+                actual_size_bytes: None,
+                expected_sha256: entry.sha256.clone(),
+                actual_sha256: None,
+                status: VerifyStatus::Error,
+                passed: false,
+                detail: format!("metadata error: {e}"),
+            };
+        }
+    };
+    let path_meta = match fs::metadata(&resolved_buf) {
+        Ok(m) => m,
+        Err(_) => {
+            return VerifiedArtifact {
+                section,
+                role: entry.role.clone(),
+                path: entry.path.clone(),
+                resolved_path: resolved_str,
+                format: entry.format.clone(),
+                expected_size_bytes: entry.size_bytes,
+                actual_size_bytes: None,
+                expected_sha256: entry.sha256.clone(),
+                actual_sha256: None,
+                status: VerifyStatus::Error,
+                passed: false,
+                detail: "file changed while hashing".to_string(),
+            };
+        }
+    };
+
+    #[cfg(unix)]
+    let inode_changed = {
+        use std::os::unix::fs::MetadataExt;
+        (fd_meta.dev(), fd_meta.ino()) != before_dev_ino
+            || (path_meta.dev(), path_meta.ino()) != before_dev_ino
+    };
+    #[cfg(not(unix))]
+    let inode_changed = false;
+
+    if inode_changed
+        || !path_meta.is_file()
+        || actual_size != before_size
+        || fd_meta.len() != before_size
+        || path_meta.len() != before_size
+        || fd_meta.modified().ok() != before_mtime
+        || path_meta.modified().ok() != before_mtime
+    {
+        return VerifiedArtifact {
+            section,
+            role: entry.role.clone(),
+            path: entry.path.clone(),
+            resolved_path: resolved_str,
+            format: entry.format.clone(),
+            expected_size_bytes: entry.size_bytes,
+            actual_size_bytes: None,
+            expected_sha256: entry.sha256.clone(),
+            actual_sha256: None,
+            status: VerifyStatus::Error,
+            passed: false,
+            detail: "file changed while hashing".to_string(),
+        };
+    }
+
+    if actual_size != entry.size_bytes {
+        return VerifiedArtifact {
+            section,
+            role: entry.role.clone(),
+            path: entry.path.clone(),
+            resolved_path: resolved_str,
+            format: entry.format.clone(),
+            expected_size_bytes: entry.size_bytes,
+            actual_size_bytes: Some(actual_size),
+            expected_sha256: entry.sha256.clone(),
+            actual_sha256: Some(actual_sha256),
+            status: VerifyStatus::SizeMismatch,
+            passed: false,
+            detail: format!(
+                "size mismatch: expected {} bytes, got {actual_size} bytes",
+                entry.size_bytes
+            ),
+        };
+    }
+
+    if actual_sha256 != entry.sha256 {
+        let detail = format!(
+            "sha256 mismatch: expected {}…, got {}…",
+            &entry.sha256[..16],
+            &actual_sha256[..16]
+        );
+        return VerifiedArtifact {
+            section,
+            role: entry.role.clone(),
+            path: entry.path.clone(),
+            resolved_path: resolved_str,
+            format: entry.format.clone(),
+            expected_size_bytes: entry.size_bytes,
+            actual_size_bytes: Some(actual_size),
+            expected_sha256: entry.sha256.clone(),
+            actual_sha256: Some(actual_sha256),
+            status: VerifyStatus::HashMismatch,
+            passed: false,
+            detail,
+        };
+    }
+
+    VerifiedArtifact {
+        section,
+        role: entry.role.clone(),
+        path: entry.path.clone(),
+        resolved_path: resolved_str,
+        format: entry.format.clone(),
+        expected_size_bytes: entry.size_bytes,
+        actual_size_bytes: Some(actual_size),
+        expected_sha256: entry.sha256.clone(),
+        actual_sha256: Some(actual_sha256),
+        status: VerifyStatus::Verified,
+        passed: true,
+        detail: format!("sha256 & size verified ({actual_size} bytes)"),
+    }
+}
+
+/// Verify the cryptographic SHA-256 digests and byte lengths recorded in a standalone
+/// provenance manifest (`--manifest`) or an evidence dossier `manifest.json`.
+pub fn verify_manifest(manifest_path: &Path, options: &VerifyOptions) -> Result<VerifyReport> {
+    let (manifest_file, _) = open_regular_file(manifest_path).map_err(|e| {
+        Error::Io(io::Error::new(
+            e.kind(),
+            format!("manifest '{}': {e}", manifest_path.display()),
+        ))
+    })?;
+    if let Some(ref base) = options.base_dir {
+        if base.as_os_str().is_empty() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "base_dir must not be empty",
+            )));
+        }
+        let bmeta = fs::metadata(base).map_err(|e| {
+            Error::Io(io::Error::new(
+                e.kind(),
+                format!("base_dir '{}': {e}", base.display()),
+            ))
+        })?;
+        if !bmeta.is_dir() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("base_dir '{}' is not a directory", base.display()),
+            )));
+        }
+    }
+
+    let reader = io::BufReader::new(manifest_file);
+    let parsed: ParsedManifest = serde_json::from_reader(reader)?;
+
+    for (field, val) in [
+        ("run_id", parsed.run_id.as_str()),
+        ("timestamp_utc", parsed.timestamp_utc.as_str()),
+        ("tool_name", parsed.tool_name.as_str()),
+        ("tool_version", parsed.tool_version.as_str()),
+        ("command", parsed.command.as_str()),
+    ] {
+        if val.trim().is_empty() {
+            return Err(Error::InvalidRule(format!(
+                "manifest '{field}' must not be empty"
+            )));
+        }
+    }
+    if parsed.inputs.is_empty() {
+        return Err(Error::InvalidRule(
+            "manifest 'inputs' must contain at least one entry".to_string(),
+        ));
+    }
+    if parsed.outputs.as_ref().is_some_and(Vec::is_empty) {
+        return Err(Error::InvalidRule(
+            "manifest 'outputs' must not be an empty array".to_string(),
+        ));
+    }
+
+    for entry in parsed.inputs.iter().chain(parsed.outputs.iter().flatten()) {
+        if entry.role.trim().is_empty() {
+            return Err(Error::InvalidRule(
+                "manifest entry role must not be empty".to_string(),
+            ));
+        }
+        if entry.path.is_empty() {
+            return Err(Error::InvalidRule(format!(
+                "manifest entry '{}' path must not be empty",
+                entry.role
+            )));
+        }
+        if entry.format.trim().is_empty() {
+            return Err(Error::InvalidRule(format!(
+                "manifest entry '{}' format must not be empty",
+                entry.role
+            )));
+        }
+        if !is_valid_sha256_hex(&entry.sha256) {
+            return Err(Error::InvalidRule(format!(
+                "manifest entry '{}' ('{}') has invalid sha256 digest '{}' (expected 64 lowercase hex chars)",
+                entry.role, entry.path, entry.sha256
+            )));
+        }
+    }
+
+    let mut targets: Vec<(VerifySection, &FileProvenance)> = Vec::new();
+    if matches!(options.scope, VerifyScope::All | VerifyScope::InputsOnly) {
+        for inp in &parsed.inputs {
+            targets.push((VerifySection::Input, inp));
+        }
+    }
+    if matches!(options.scope, VerifyScope::All | VerifyScope::OutputsOnly) {
+        match &parsed.outputs {
+            Some(outs) => {
+                for out in outs {
+                    targets.push((VerifySection::Output, out));
+                }
+            }
+            None if options.scope == VerifyScope::OutputsOnly => {
+                return Err(Error::InvalidRule(format!(
+                    "manifest '{}' has no 'outputs' section to verify with --outputs-only",
+                    manifest_path.display()
+                )));
+            }
+            None => {}
+        }
+    }
+
+    if targets.is_empty() {
+        return Err(Error::InvalidRule(format!(
+            "manifest '{}' contains no artifacts for scope '{}'",
+            manifest_path.display(),
+            options.scope.as_str()
+        )));
+    }
+
+    let manifest_dir = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_ref = options.base_dir.as_deref();
+    let mut artifacts = Vec::with_capacity(targets.len());
+    for (sec, entry) in targets {
+        artifacts.push(verify_one_entry(
+            sec,
+            entry,
+            manifest_dir,
+            base_ref,
+            options.scope,
+        ));
+    }
+
+    let verified_count = artifacts.iter().filter(|a| a.passed).count();
+    let failed_count = artifacts.len() - verified_count;
+
+    Ok(VerifyReport {
+        manifest_path: manifest_path.display().to_string(),
+        run_id: parsed.run_id,
+        timestamp_utc: parsed.timestamp_utc,
+        tool_name: parsed.tool_name,
+        tool_version: parsed.tool_version,
+        command: parsed.command,
+        scope: options.scope,
+        verified_count,
+        failed_count,
+        all_verified: failed_count == 0,
+        artifacts,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -920,5 +1514,237 @@ mod tests {
         assert!(write_bytes_for_snapshot(&input, b"clobber", &snap).is_err());
         assert_eq!(fs::read(&input).unwrap(), b"a,b\n1,2\n");
         let _ = fs::remove_file(&input);
+    }
+
+    #[test]
+    fn verify_manifest_detects_tampering_resizing_missing_and_scopes() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("dataslice_verify_test_{pid}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let inp = dir.join("input.csv");
+        let out_file = dir.join("report.md");
+        fs::write(&inp, b"x,y\n1,2\n").unwrap();
+        fs::write(&out_file, b"# Report\n").unwrap();
+
+        let prov = build_provenance("evidence", &[("input", inp.as_path())]).unwrap();
+        let out_entry = file_provenance("report_md", &out_file).unwrap();
+        let manifest_path = dir.join("manifest.json");
+        let manifest_val = serde_json::json!({
+            "run_id": prov.run_id,
+            "timestamp_utc": prov.timestamp_utc,
+            "tool_name": prov.tool_name,
+            "tool_version": prov.tool_version,
+            "command": prov.command,
+            "inputs": prov.inputs,
+            "outputs": [out_entry],
+            "disclaimer": "test disclaimer"
+        });
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest_val).unwrap(),
+        )
+        .unwrap();
+
+        // 1. Clean dossier verifies 2/2
+        let ok = verify_manifest(&manifest_path, &VerifyOptions::default()).unwrap();
+        assert!(ok.all_verified);
+        assert_eq!(ok.verified_count, 2);
+        assert_eq!(ok.failed_count, 0);
+
+        // 2. Same-size byte flip -> HashMismatch
+        fs::write(&out_file, b"# ReporX\n").unwrap();
+        let hash_bad = verify_manifest(&manifest_path, &VerifyOptions::default()).unwrap();
+        assert!(!hash_bad.all_verified);
+        assert_eq!(hash_bad.artifacts[1].status, VerifyStatus::HashMismatch);
+
+        // 3. InputsOnly ignores tampered output
+        let inp_only = verify_manifest(
+            &manifest_path,
+            &VerifyOptions {
+                base_dir: None,
+                scope: VerifyScope::InputsOnly,
+            },
+        )
+        .unwrap();
+        assert!(inp_only.all_verified);
+        assert_eq!(inp_only.verified_count, 1);
+
+        // Restore output, resize input -> SizeMismatch, OutputsOnly still passes
+        fs::write(&out_file, b"# Report\n").unwrap();
+        fs::write(&inp, b"x,y\n1,2,3\n").unwrap();
+        let size_bad = verify_manifest(&manifest_path, &VerifyOptions::default()).unwrap();
+        assert_eq!(size_bad.artifacts[0].status, VerifyStatus::SizeMismatch);
+
+        // Remove input -> Missing, OutputsOnly passes
+        fs::remove_file(&inp).unwrap();
+        let miss = verify_manifest(&manifest_path, &VerifyOptions::default()).unwrap();
+        assert_eq!(miss.artifacts[0].status, VerifyStatus::Missing);
+        let out_only = verify_manifest(
+            &manifest_path,
+            &VerifyOptions {
+                base_dir: None,
+                scope: VerifyScope::OutputsOnly,
+            },
+        )
+        .unwrap();
+        assert!(out_only.all_verified);
+
+        // Standalone manifest rejects --outputs-only and malformed sha256
+        fs::write(&inp, b"x,y\n1,2\n").unwrap();
+        let standalone_path = dir.join("standalone.json");
+        write_manifest(&standalone_path, &prov).unwrap();
+        assert!(verify_manifest(
+            &standalone_path,
+            &VerifyOptions {
+                base_dir: None,
+                scope: VerifyScope::OutputsOnly,
+            },
+        )
+        .is_err());
+
+        let bad_hex_path = dir.join("bad_hex.json");
+        fs::write(
+            &bad_hex_path,
+            r#"{"run_id":"r","timestamp_utc":"t","tool_name":"d","tool_version":"0.3","command":"c","inputs":[{"role":"input","path":"a","format":"csv","size_bytes":1,"sha256":"NOT_HEX"}]}"#,
+        )
+        .unwrap();
+        assert!(verify_manifest(&bad_hex_path, &VerifyOptions::default()).is_err());
+
+        // Schema strictness: unknown fields on Provenance/manifest & empty inputs/outputs rejected
+        let valid_sha = "a".repeat(64);
+        assert!(serde_json::from_str::<Provenance>(
+            r#"{"run_id":"r","timestamp_utc":"t","tool_name":"d","tool_version":"0.3","command":"c","inputs":[],"extra":1}"#
+        )
+        .is_err());
+        for bad_manifest in [
+            format!(
+                r#"{{"run_id":"r","timestamp_utc":"t","tool_name":"d","tool_version":"0.3","command":"c","inputs":[],"outputs":[{{"role":"o","path":"a","format":"md","size_bytes":1,"sha256":"{valid_sha}"}}]}}"#
+            ),
+            format!(
+                r#"{{"run_id":"r","timestamp_utc":"t","tool_name":"d","tool_version":"0.3","command":"c","inputs":[{{"role":"i","path":"a","format":"csv","size_bytes":1,"sha256":"{valid_sha}"}}],"outputs":[]}}"#
+            ),
+            format!(
+                r#"{{"run_id":" ","timestamp_utc":"t","tool_name":"d","tool_version":"0.3","command":"c","inputs":[{{"role":"i","path":"a","format":"csv","size_bytes":1,"sha256":"{valid_sha}"}}]}}"#
+            ),
+            format!(
+                r#"{{"run_id":"r","timestamp_utc":"t","tool_name":"d","tool_version":"0.3","command":"c","extra":true,"inputs":[{{"role":"i","path":"a","format":"csv","size_bytes":1,"sha256":"{valid_sha}"}}]}}"#
+            ),
+        ] {
+            let p = dir.join("strict_bad.json");
+            fs::write(&p, bad_manifest).unwrap();
+            assert!(verify_manifest(&p, &VerifyOptions::default()).is_err());
+        }
+
+        // Copied-dossier isolation: dossier_a intact, dossier_b tampered/deleted -> MUST NOT leak to dossier_a
+        let dossier_a = dir.join("dossier_a");
+        let dossier_b = dir.join("dossier_b");
+        fs::create_dir_all(&dossier_a).unwrap();
+        fs::create_dir_all(&dossier_b).unwrap();
+        let rep_a = dossier_a.join("report.html");
+        fs::write(&rep_a, b"<html>clean</html>").unwrap();
+        let out_a = file_provenance("report_html", &rep_a).unwrap();
+        let man_a = serde_json::json!({
+            "run_id": prov.run_id,
+            "timestamp_utc": prov.timestamp_utc,
+            "tool_name": prov.tool_name,
+            "tool_version": prov.tool_version,
+            "command": "evidence",
+            "inputs": prov.inputs,
+            "outputs": [out_a],
+        });
+        let man_bytes = serde_json::to_vec_pretty(&man_a).unwrap();
+        fs::write(dossier_a.join("manifest.json"), &man_bytes).unwrap();
+        fs::write(dossier_b.join("manifest.json"), &man_bytes).unwrap();
+        fs::write(dossier_b.join("report.html"), b"<html>TAMPER</html>").unwrap();
+
+        let copied_tamper = verify_manifest(
+            &dossier_b.join("manifest.json"),
+            &VerifyOptions {
+                base_dir: None,
+                scope: VerifyScope::OutputsOnly,
+            },
+        )
+        .unwrap();
+        assert!(!copied_tamper.all_verified);
+        assert_eq!(
+            copied_tamper.artifacts[0].status,
+            VerifyStatus::SizeMismatch
+        );
+
+        fs::remove_file(dossier_b.join("report.html")).unwrap();
+        let copied_del = verify_manifest(
+            &dossier_b.join("manifest.json"),
+            &VerifyOptions {
+                base_dir: None,
+                scope: VerifyScope::OutputsOnly,
+            },
+        )
+        .unwrap();
+        assert!(!copied_del.all_verified);
+        assert_eq!(copied_del.artifacts[0].status, VerifyStatus::Missing);
+
+        // Relocated workspace with relative inputs + outputs
+        let ws_reloc = dir.join("relocated_ws");
+        fs::create_dir_all(ws_reloc.join("data")).unwrap();
+        fs::create_dir_all(ws_reloc.join("pack")).unwrap();
+        fs::write(ws_reloc.join("data/in.csv"), b"k\n1\n").unwrap();
+        fs::write(ws_reloc.join("pack/report.md"), b"ok\n").unwrap();
+        let in_sha = sha256_bytes(b"k\n1\n");
+        let out_sha = sha256_bytes(b"ok\n");
+        let rel_man = serde_json::json!({
+            "run_id": "r1",
+            "timestamp_utc": "2026-01-01T00:00:00Z",
+            "tool_name": "dataslice",
+            "tool_version": "0.3.0",
+            "command": "evidence",
+            "inputs": [{"role":"input","path":"data/in.csv","format":"csv","size_bytes":4,"sha256":in_sha}],
+            "outputs": [{"role":"report_md","path":"old_pack/report.md","format":"md","size_bytes":3,"sha256":out_sha}]
+        });
+        let rel_man_path = ws_reloc.join("pack/manifest.json");
+        fs::write(&rel_man_path, serde_json::to_vec_pretty(&rel_man).unwrap()).unwrap();
+        let rel_all = verify_manifest(
+            &rel_man_path,
+            &VerifyOptions {
+                base_dir: Some(ws_reloc.clone()),
+                scope: VerifyScope::All,
+            },
+        )
+        .unwrap();
+        assert!(rel_all.all_verified);
+        assert_eq!(rel_all.verified_count, 2);
+
+        // Non-regular targets: directory and Unix named FIFO return immediately without hanging
+        assert!(verify_manifest(&dossier_a, &VerifyOptions::default()).is_err());
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let fifo_path = dir.join("trap.fifo");
+            let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert!(verify_manifest(&fifo_path, &VerifyOptions::default()).is_err());
+
+            let fifo_man = serde_json::json!({
+                "run_id": "r1",
+                "timestamp_utc": "2026-01-01T00:00:00Z",
+                "tool_name": "dataslice",
+                "tool_version": "0.3.0",
+                "command": "profile",
+                "inputs": [{"role":"input","path":fifo_path.display().to_string(),"format":"csv","size_bytes":1,"sha256":valid_sha}]
+            });
+            let fifo_man_path = dir.join("fifo_man.json");
+            fs::write(
+                &fifo_man_path,
+                serde_json::to_vec_pretty(&fifo_man).unwrap(),
+            )
+            .unwrap();
+            let fifo_rep = verify_manifest(&fifo_man_path, &VerifyOptions::default()).unwrap();
+            assert!(!fifo_rep.all_verified);
+            assert_eq!(fifo_rep.artifacts[0].status, VerifyStatus::Error);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

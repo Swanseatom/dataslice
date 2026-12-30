@@ -1150,6 +1150,7 @@ pub fn infer_rules(path: &Path) -> Result<RuleSet> {
                     | DataType::Boolean
                     | DataType::Dictionary(_, _)
             ) && !st.format_error
+                && !st.distinct_capped
             {
                 match ArrayFormatter::try_new(col.as_ref(), &fmt_opts) {
                     Ok(formatter) => {
@@ -1161,11 +1162,12 @@ pub fn infer_rules(path: &Path) -> Result<RuleSet> {
                             if st.dtype != DataType::Boolean && s.trim() != s {
                                 st.has_whitespace = true;
                             }
-                            if !st.distinct_capped && !st.distinct.contains(&s) {
+                            if !st.distinct.contains(&s) {
                                 if st.distinct.len() < INFER_MAX_CATEGORIES {
                                     st.distinct.insert(s);
                                 } else {
                                     st.distinct_capped = true;
+                                    break;
                                 }
                             }
                         }

@@ -7,7 +7,7 @@ use dataslice_core::corr::CorrReport;
 use dataslice_core::diff::DiffReport;
 use dataslice_core::join::JoinCheckReport;
 use dataslice_core::profile::{ColumnKind, ColumnProfile, ProfileReport};
-use dataslice_core::provenance::Provenance;
+use dataslice_core::provenance::{Provenance, VerifyReport, VerifyStatus};
 use owo_colors::OwoColorize;
 
 fn use_color() -> bool {
@@ -825,6 +825,57 @@ pub fn write_check(out: &mut impl Write, report: &CheckReport) -> io::Result<()>
     Ok(())
 }
 
+pub fn print_verify(report: &VerifyReport) -> io::Result<()> {
+    let mut out = io::stdout();
+    write_verify(&mut out, report)
+}
+
+pub fn write_verify(out: &mut impl Write, report: &VerifyReport) -> io::Result<()> {
+    writeln!(
+        out,
+        "{} {}  [scope={} | {} verified | {} failed]",
+        "dataslice verify".bold().cyan(),
+        sanitize_term(&report.manifest_path).bold(),
+        report.scope.as_str(),
+        report.verified_count.green(),
+        if report.failed_count > 0 {
+            report.failed_count.red().to_string()
+        } else {
+            report.failed_count.to_string()
+        },
+    )?;
+    writeln!(
+        out,
+        "  run_id: {}  |  time: {}  |  tool: {} v{}  |  cmd: {}",
+        sanitize_term(&report.run_id),
+        sanitize_term(&report.timestamp_utc),
+        sanitize_term(&report.tool_name),
+        sanitize_term(fmt_version(&report.tool_version)),
+        sanitize_term(&report.command),
+    )?;
+    writeln!(out)?;
+    let mut table = Table::new();
+    table
+        .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
+        .set_content_arrangement(ContentArrangement::Dynamic)
+        .set_header(vec!["Status", "Section", "Role", "Path", "Detail"]);
+    for a in &report.artifacts {
+        let status = match a.status {
+            VerifyStatus::Verified => Cell::new(a.status.as_str()).fg(Color::Green),
+            _ => Cell::new(a.status.as_str()).fg(Color::Red),
+        };
+        table.add_row(vec![
+            status,
+            Cell::new(a.section.as_str()),
+            Cell::new(sanitize_term(&a.role)),
+            Cell::new(sanitize_term(&a.path)),
+            Cell::new(sanitize_term(&a.detail)),
+        ]);
+    }
+    writeln!(out, "{table}")?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -872,5 +923,45 @@ mod tests {
         assert!(text.contains("DQ Dimension Summary"));
         assert!(text.contains("Rule Results"));
         assert!(text.contains("Rationale"));
+    }
+
+    #[test]
+    fn write_verify_sanitizes_control_chars() {
+        use dataslice_core::provenance::{
+            VerifiedArtifact, VerifyReport, VerifyScope, VerifySection, VerifyStatus,
+        };
+        let rep = VerifyReport {
+            manifest_path: "m\x1b[38;5;199m.json".to_string(),
+            run_id: "r\x07".to_string(),
+            timestamp_utc: "2026-01-01".to_string(),
+            tool_name: "dataslice".to_string(),
+            tool_version: "0.3.0".to_string(),
+            command: "evidence".to_string(),
+            scope: VerifyScope::All,
+            verified_count: 1,
+            failed_count: 0,
+            all_verified: true,
+            artifacts: vec![VerifiedArtifact {
+                section: VerifySection::Input,
+                role: "input".to_string(),
+                path: "data\x1b]0;bad\x07.parquet".to_string(),
+                resolved_path: "data.parquet".to_string(),
+                format: "parquet".to_string(),
+                expected_size_bytes: 10,
+                actual_size_bytes: Some(10),
+                expected_sha256: "a".repeat(64),
+                actual_sha256: Some("a".repeat(64)),
+                status: VerifyStatus::Verified,
+                passed: true,
+                detail: "verified".to_string(),
+            }],
+        };
+        let mut buf = Vec::new();
+        write_verify(&mut buf, &rep).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(!text.contains("\x1b[38;5;199m"));
+        assert!(!text.contains("\x1b]0;bad"));
+        assert!(!text.contains('\x07'));
+        assert!(text.contains("VERIFIED"));
     }
 }
