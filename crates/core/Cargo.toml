@@ -8,6 +8,8 @@ repository.workspace = true
 [dependencies]
 arrow.workspace = true
 arrow-csv.workspace = true
+arrow-ipc.workspace = true
+arrow-json.workspace = true
 arrow-schema.workspace = true
 parquet.workspace = true
 serde.workspace = true

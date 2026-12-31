@@ -1,8 +1,8 @@
 # dataslice
 
-A fast, single-binary Rust CLI and interactive TUI for triaging, join-checking, diffing, validating, and exploring Parquet and CSV datasets before and during modelling.
+A fast, single-binary Rust CLI and interactive TUI for triaging, join-checking, diffing, validating, verifying, and exploring Parquet, CSV, Arrow IPC, and JSONL/NDJSON datasets before and during modelling.
 
-Built directly on Apache Arrow (`arrow` + `parquet`) so you can sanity-check a million-row data drop or catch silent regressions in a `v1 → v2` refresh in **under 200 ms** — without spinning up a notebook.
+Built directly on Apache Arrow (`arrow` + `parquet` + `arrow-ipc` + `arrow-json`) so you can sanity-check a million-row data drop or catch silent regressions in a `v1 → v2` refresh in **under 200 ms** — without spinning up a notebook.
 
 ## Commands
 
@@ -10,24 +10,33 @@ Built directly on Apache Arrow (`arrow` + `parquet`) so you can sanity-check a m
 | :--- | :--- |
 | `dataslice profile <file>` | Tail-aware summary: nulls/`NaN`/`±Inf`, sentinels (`-999`, `"NA"`), quantiles (`p0.1`–`p99.9`), ES/CVaR, skew, excess kurtosis, whitespace/case variants, weekday coverage gaps, `--group-by <col>`, and bounded-memory `--streaming` (`t-digest`) |
 | `dataslice explore <file>` | Interactive `ratatui` explorer with arrow-key navigation, 12-bin histograms (`l` log scale), `/` column search, and sorting by nulls or warnings |
-| `dataslice diff <v1> <v2>` | Schema drift, `rayon`-parallelized numeric drift (PSI, exact KS, IQR-relative scale shifts, null shifts, total finite-loss detection), category drift, `--date-col` coverage drift, `--key` historical restatements, and `--tui` drill-down |
+| `dataslice diff <v1> <v2>` | Schema drift, `rayon`-parallelized numeric drift (PSI, KS, IQR-relative scale shifts, null shifts, total finite-loss detection), category drift, `--date-col` coverage drift, `--key` historical restatements, bounded-memory `--streaming` (`t-digest` PSI/KS), and `--tui` drill-down |
 | `dataslice join-check <left> <right> --on <col>` | Key dtype mismatches, null/whitespace keys, duplicate keys & max multiplicity, saturating `u128`/`i128` SQL left-join fan-out forecast, orphan key sample, and optional `--date-col` window overlap |
 | `dataslice corr <file>` | Zero-row-storage streaming Pearson (`O(K²)` `PairWelford`) or single-pass pre-ranked Spearman (`--method spearman`) rendered as a 24-bit ANSI heatmap (`NO_COLOR`-aware) |
-| `dataslice check <file> --rules <rules.json>` | Declarative CI quality gates (`max_null_pct`, `min`, `max`, `allowed_values`, `unique`, `no_whitespace`, `pattern`, `lte_column`, `gte_column`, `max_age_days` with `--as-of`) with DQ dimensions, severities, rationales, `--fail-on-severity`, and strict JSON validation (`deny_unknown_fields`) |
-| `dataslice rules init\|validate` | Draft an annotated starter `rules.json` from a baseline dataset (`init <file> --out <rules.json>`) or strictly validate a ruleset in CI without loading data (`validate <rules.json>`) |
-| `dataslice evidence <file> --rules <rules.json> --out <dir>` | Self-contained validation dossier (`report.html`, `report.md`, `report.json`, and `manifest.json`) bundling `check`, `profile`, optional `--baseline` `diff`, optional `--lookup`/`--on` `join-check`, optional `--corr`, and SHA-256 input/output checksums |
+| `dataslice check <file> --rules <rules.json>` | Declarative CI quality gates (`max_null_pct`, `min`, `max`, `allowed_values`, `unique`, `no_whitespace`, `pattern`, `lte_column`, `gte_column`, `max_age_days` with `--as-of`, and conditional `when` sub-population predicates) with DQ dimensions, severities, rationales, `--fail-on-severity`, and strict JSON validation (`deny_unknown_fields`) |
+| `dataslice rules init\|validate\|list` | Draft an annotated starter `rules.json` from a baseline dataset (`init <file> --out <rules.json>`), strictly validate a ruleset in CI without loading data (`validate <rules.json>`), or discover and validate bundled/directory rule packs (`list [--dir <path>]`) |
+| `dataslice evidence <file> --rules <rules.json> --out <dir>` | Self-contained validation dossier (`report.html`, `report.md`, `report.json`, and `manifest.json`) bundling `check`, `profile`, optional `--baseline` `diff`, optional `--lookup`/`--on` `join-check`, optional `--corr`, `--streaming` support, and SHA-256 input/output checksums |
+| `dataslice verify <manifest.json>` | Cryptographically verify SHA-256 checksums and file sizes recorded in a `--manifest` or `evidence` dossier (`--base-dir`, `--inputs-only`, `--outputs-only`) |
 | `dataslice gen` | Pure-Rust, deterministic, 64K-row streaming Parquet generator (`trades_v1.parquet`, `trades_v2.parquet`, `counterparties.parquet` — no Python needed) |
+
+## Supported Input Formats
+
+- **Parquet** (`.parquet`, `.pq`) — native column projection pushdown & footer-based memory estimation
+- **CSV** (`.csv`) — streaming `64K` batches with schema inference & projection
+- **Arrow IPC** (`.arrow`, `.ipc`, `.feather`) — file & stream readers with native column projection
+- **JSONL / NDJSON** (`.jsonl`, `.ndjson`) — streaming `64K` batches with schema inference & projection
 
 ## Output Formats & CI Gates
 
 Every analytical command supports `--format table|json|md|html` (plus `--json` shorthand), with full section parity and proper escaping for pasting directly into PRs, Jira tickets, or browsers:
 
 - **CI exit codes:**
-  - `diff --fail-on-schema-change --fail-on-psi 0.25` (also fails if a numeric column loses 100% of finite values)
+  - `diff --fail-on-schema-change --fail-on-psi 0.25 [--streaming]` (also fails if a numeric column loses 100% of finite values)
   - `join-check --fail-on-fanout`
   - `check --rules rules.json [--as-of YYYY-MM-DD] [--fail-on-severity <level>]`
-  - `rules validate rules.json`
-  - `evidence --rules rules.json --out <dir> [--lookup <file> --on <col> --fail-on-fanout] [--corr] [--as-of YYYY-MM-DD] [--fail-on-severity <level>]`
+  - `rules validate rules.json` / `rules list [--dir <path>]`
+  - `evidence --rules rules.json --out <dir> [--lookup <file> --on <col> --fail-on-fanout] [--corr] [--as-of YYYY-MM-DD] [--streaming] [--fail-on-severity <level>]`
+  - `verify <manifest.json> [--base-dir <dir>] [--inputs-only | --outputs-only]`
 
 ## Benchmarks (1,000,000 rows)
 
@@ -151,7 +160,14 @@ To export a self-contained validation dossier (`report.html`, `report.md`, `repo
   --out ./evidence_out
 ```
 
-> **Scope note:** `dataslice` produces deterministic, reproducible technical DQ evidence aligned with common *BCBS 239* / *ECB EGIM* / *PRA SS1/23* dimensions. It does **not** constitute legal compliance certification, and thresholds in `rules/credit_irb_template.json` are illustrative examples only.
+> **Scope note:** `dataslice` produces deterministic, reproducible technical DQ evidence aligned with common *BCBS 239* / *ECB EGIM* / *FRTB-IMA* / *PRA SS1/23* dimensions. It does **not** constitute legal compliance certification, and thresholds in `rules/credit_irb_template.json` and `rules/market_risk_ima_template.json` are illustrative examples only.
+
+To verify an archived dossier or manifest later:
+
+```bash
+./target/release/dataslice verify ./evidence_out/manifest.json
+./target/release/dataslice verify ./evidence_out/manifest.json --outputs-only
+```
 
 ### TUI Keybindings
 

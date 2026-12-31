@@ -233,7 +233,7 @@ fn should_stream_pair(
 #[command(
     name = "dataslice",
     version,
-    about = "Fast CLI & TUI for triaging, join-checking, diffing, checking, and exploring Parquet/CSV datasets."
+    about = "Fast CLI & TUI for triaging, join-checking, diffing, checking, verifying, and exploring Parquet, CSV, Arrow IPC, and JSONL datasets."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -248,9 +248,9 @@ enum RulesCommand {
         rules: PathBuf,
     },
 
-    /// Infer a draft annotated ruleset from a baseline Parquet or CSV dataset
+    /// Infer a draft annotated ruleset from a baseline dataset (Parquet, CSV, Arrow IPC, or JSONL)
     Init {
-        /// Path to baseline Parquet or CSV file
+        /// Path to baseline dataset file (Parquet, CSV, Arrow IPC, or JSONL)
         file: PathBuf,
 
         /// Output path for the generated draft JSON rules file
@@ -278,7 +278,7 @@ enum RulesCommand {
 enum Commands {
     /// Tail-aware column summary, sentinel hints, categoricals, and date coverage
     Profile {
-        /// Path to Parquet or CSV file
+        /// Path to dataset file (Parquet, CSV, Arrow IPC, or JSONL)
         file: PathBuf,
 
         /// Optional date/timestamp column for coverage and gap analysis
@@ -311,7 +311,7 @@ enum Commands {
 
     /// Interactive TUI dataset explorer with live histograms and tail quantiles
     Explore {
-        /// Path to Parquet or CSV file
+        /// Path to dataset file (Parquet, CSV, Arrow IPC, or JSONL)
         file: PathBuf,
 
         /// Optional date/timestamp column for coverage and gap analysis
@@ -409,7 +409,7 @@ enum Commands {
 
     /// Print a terminal correlation heatmap for numeric columns
     Corr {
-        /// Path to Parquet or CSV file
+        /// Path to dataset file (Parquet, CSV, Arrow IPC, or JSONL)
         file: PathBuf,
 
         /// Correlation method (pearson or spearman)
@@ -434,7 +434,7 @@ enum Commands {
 
     /// Validate a dataset against declarative JSON quality rules (CI-friendly exit code)
     Check {
-        /// Path to Parquet or CSV file
+        /// Path to dataset file (Parquet, CSV, Arrow IPC, or JSONL)
         file: PathBuf,
 
         /// Path to JSON rules file
@@ -461,7 +461,7 @@ enum Commands {
         prov: ProvenanceArgs,
     },
 
-    /// Validate or draft declarative JSON quality rulesets
+    /// Validate, draft, or list declarative JSON quality rulesets
     Rules {
         #[command(subcommand)]
         action: RulesCommand,
@@ -469,7 +469,7 @@ enum Commands {
 
     /// Generate a self-contained DQ evidence dossier (HTML, Markdown, JSON, and SHA-256 manifest)
     Evidence {
-        /// Path to Parquet or CSV file
+        /// Path to dataset file (Parquet, CSV, Arrow IPC, or JSONL)
         file: PathBuf,
 
         /// Path to JSON rules file
