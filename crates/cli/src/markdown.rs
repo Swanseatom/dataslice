@@ -234,8 +234,13 @@ pub fn profile_md(report: &ProfileReport) -> String {
 
 pub fn diff_md(report: &DiffReport) -> String {
     let mut out = String::new();
+    let mode = if report.streaming {
+        " | **Mode:** streaming (t-digest)"
+    } else {
+        ""
+    };
     out.push_str(&format!(
-        "## dataslice diff: `{}` → `{}`\n\n- **Rows:** {} → {} ({:+} | {:+.1}%)\n\n",
+        "## dataslice diff: `{}` → `{}`\n\n- **Rows:** {} → {} ({:+} | {:+.1}%){mode}\n\n",
         report.left_path,
         report.right_path,
         report.left_rows,

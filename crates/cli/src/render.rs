@@ -228,12 +228,14 @@ pub fn print_profile(report: &ProfileReport) -> io::Result<()> {
 
 pub fn print_diff(report: &DiffReport) -> io::Result<()> {
     let mut out = io::stdout();
+    let mode_tag = if report.streaming { " [streaming]" } else { "" };
     writeln!(
         out,
-        "{} {} -> {}",
+        "{} {} -> {}{}",
         "dataslice diff".bold().cyan(),
         report.left_path.bold(),
         report.right_path.bold(),
+        mode_tag.dimmed(),
     )?;
     writeln!(
         out,
