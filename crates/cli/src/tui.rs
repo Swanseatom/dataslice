@@ -1,17 +1,19 @@
-use crate::fmt::fmt_num as fmt_opt;
+use crate::fmt::{fmt_num as fmt_opt, fmt_version, non_empty, sanitize_term};
 use std::time::Duration;
 
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use dataslice_core::check::{CheckReport, DqDimension, Severity};
 use dataslice_core::diff::DiffReport;
 use dataslice_core::profile::{ColumnKind, ColumnProfile, ProfileReport};
 use ratatui::{
-    layout::{Constraint, Direction, Layout},
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
         Bar, BarChart, BarGroup, Block, Borders, List, ListItem, ListState, Paragraph, Wrap,
     },
+    Frame,
 };
 
 fn is_ctrl_c(key: &crossterm::event::KeyEvent) -> bool {
@@ -917,4 +919,929 @@ fn run_diff_tui_loop(terminal: &mut ratatui::DefaultTerminal, report: &DiffRepor
     }
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Interactive DQ Pillar TUI (`dataslice check --tui`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckPane {
+    Pillars,
+    Rules,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckSort {
+    Default,
+    SeverityDesc,
+    FailedFirst,
+}
+
+impl CheckSort {
+    fn next(self) -> Self {
+        match self {
+            Self::Default => Self::SeverityDesc,
+            Self::SeverityDesc => Self::FailedFirst,
+            Self::FailedFirst => Self::Default,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Default => "order",
+            Self::SeverityDesc => "severity↓",
+            Self::FailedFirst => "failed↑",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PillarRow {
+    pub dimension: Option<DqDimension>,
+    pub passed: usize,
+    pub failed: usize,
+    pub worst_fail_severity: Option<Severity>,
+}
+
+impl PillarRow {
+    fn label(&self) -> &'static str {
+        match self.dimension {
+            None => "all",
+            Some(d) => d.as_str(),
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.passed.saturating_add(self.failed)
+    }
+}
+
+pub(crate) const ALL_DQ_DIMENSIONS: [DqDimension; 7] = [
+    DqDimension::Completeness,
+    DqDimension::Validity,
+    DqDimension::Accuracy,
+    DqDimension::Consistency,
+    DqDimension::Uniqueness,
+    DqDimension::Timeliness,
+    DqDimension::Stability,
+];
+
+pub(crate) fn build_check_pillars(report: &CheckReport) -> Vec<PillarRow> {
+    let mut all_passed = 0usize;
+    let mut all_failed = 0usize;
+    let mut all_worst: Option<Severity> = None;
+
+    for r in &report.results {
+        if r.passed {
+            all_passed += 1;
+        } else {
+            all_failed += 1;
+            all_worst = Some(all_worst.map_or(r.severity, |w| w.max(r.severity)));
+        }
+    }
+
+    let mut rows = Vec::with_capacity(ALL_DQ_DIMENSIONS.len() + 1);
+    rows.push(PillarRow {
+        dimension: None,
+        passed: all_passed,
+        failed: all_failed,
+        worst_fail_severity: all_worst,
+    });
+
+    for dim in ALL_DQ_DIMENSIONS {
+        let mut passed = 0usize;
+        let mut failed = 0usize;
+        let mut worst: Option<Severity> = None;
+        for r in report.results.iter().filter(|r| r.dimension == dim) {
+            if r.passed {
+                passed += 1;
+            } else {
+                failed += 1;
+                worst = Some(worst.map_or(r.severity, |w| w.max(r.severity)));
+            }
+        }
+        rows.push(PillarRow {
+            dimension: Some(dim),
+            passed,
+            failed,
+            worst_fail_severity: worst,
+        });
+    }
+    rows
+}
+
+fn mini_ratio_bar(passed: usize, total: usize, width: usize) -> String {
+    if total == 0 {
+        return "·".repeat(width);
+    }
+    let failed = total.saturating_sub(passed);
+    let frac = (passed as f64 / total as f64).clamp(0.0, 1.0);
+    let mut filled = (frac * width as f64).round() as usize;
+    if failed > 0 && filled >= width {
+        filled = width.saturating_sub(1);
+    } else if passed > 0 && filled == 0 && width > 1 {
+        filled = 1;
+    }
+    format!(
+        "{}{}",
+        "█".repeat(filled),
+        "░".repeat(width.saturating_sub(filled))
+    )
+}
+
+fn severity_tag(sev: Severity) -> (&'static str, Color) {
+    match sev {
+        Severity::Critical => ("CRIT", Color::Red),
+        Severity::High => ("HIGH", Color::LightRed),
+        Severity::Medium => ("MED ", Color::Yellow),
+        Severity::Low => ("LOW ", Color::Gray),
+    }
+}
+
+pub(crate) struct CheckTuiState {
+    pub focus: CheckPane,
+    pub pillars: Vec<PillarRow>,
+    pub pillar_list: ListState,
+    pub rule_list: ListState,
+    pub visible_rules: Vec<usize>,
+    pub sort: CheckSort,
+    pub failed_only: bool,
+    pub search: String,
+    pub searching: bool,
+}
+
+impl CheckTuiState {
+    pub fn new(report: &CheckReport) -> Self {
+        let pillars = build_check_pillars(report);
+        let mut pillar_list = ListState::default();
+        pillar_list.select((!pillars.is_empty()).then_some(0));
+        let mut state = Self {
+            focus: CheckPane::Pillars,
+            pillars,
+            pillar_list,
+            rule_list: ListState::default(),
+            visible_rules: Vec::new(),
+            sort: CheckSort::Default,
+            failed_only: false,
+            search: String::new(),
+            searching: false,
+        };
+        state.rebuild_visible_rules(report);
+        state
+    }
+
+    pub fn selected_dimension(&self) -> Option<DqDimension> {
+        self.pillar_list
+            .selected()
+            .and_then(|i| self.pillars.get(i))
+            .and_then(|p| p.dimension)
+    }
+
+    pub fn rebuild_visible_rules(&mut self, report: &CheckReport) {
+        let dim_filter = self.selected_dimension();
+        let q = self.search.trim().to_ascii_lowercase();
+
+        let mut indices: Vec<usize> = report
+            .results
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                if let Some(d) = dim_filter {
+                    if r.dimension != d {
+                        return false;
+                    }
+                }
+                if self.failed_only && r.passed {
+                    return false;
+                }
+                if !q.is_empty() {
+                    let hit = r.column.to_ascii_lowercase().contains(&q)
+                        || r.check.to_ascii_lowercase().contains(&q)
+                        || r.detail.to_ascii_lowercase().contains(&q)
+                        || r.dimension.as_str().contains(&q)
+                        || r.severity.as_str().contains(&q)
+                        || r.rationale
+                            .as_deref()
+                            .is_some_and(|s| s.to_ascii_lowercase().contains(&q));
+                    if !hit {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        match self.sort {
+            CheckSort::Default => {}
+            CheckSort::SeverityDesc => {
+                indices.sort_by(|&a, &b| {
+                    let ra = &report.results[a];
+                    let rb = &report.results[b];
+                    rb.severity
+                        .cmp(&ra.severity)
+                        .then_with(|| ra.passed.cmp(&rb.passed))
+                        .then_with(|| a.cmp(&b))
+                });
+            }
+            CheckSort::FailedFirst => {
+                indices.sort_by(|&a, &b| {
+                    let ra = &report.results[a];
+                    let rb = &report.results[b];
+                    ra.passed
+                        .cmp(&rb.passed)
+                        .then_with(|| rb.severity.cmp(&ra.severity))
+                        .then_with(|| a.cmp(&b))
+                });
+            }
+        }
+
+        self.visible_rules = indices;
+        let next_sel = if self.visible_rules.is_empty() {
+            None
+        } else {
+            Some(
+                self.rule_list
+                    .selected()
+                    .map_or(0, |i| i.min(self.visible_rules.len() - 1)),
+            )
+        };
+        self.rule_list.select(next_sel);
+    }
+
+    pub fn handle_key(&mut self, key: crossterm::event::KeyEvent, report: &CheckReport) -> bool {
+        if key.kind != KeyEventKind::Press {
+            return false;
+        }
+        if is_ctrl_c(&key) {
+            return true;
+        }
+        if self.searching {
+            match key.code {
+                KeyCode::Enter => self.searching = false,
+                KeyCode::Esc => {
+                    self.search.clear();
+                    self.searching = false;
+                    self.rebuild_visible_rules(report);
+                }
+                KeyCode::Backspace => {
+                    self.search.pop();
+                    self.rebuild_visible_rules(report);
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.search.push(c);
+                    self.rebuild_visible_rules(report);
+                }
+                _ => {}
+            }
+            return false;
+        }
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return true,
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.focus = match self.focus {
+                    CheckPane::Pillars => CheckPane::Rules,
+                    CheckPane::Rules => CheckPane::Pillars,
+                };
+            }
+            KeyCode::Left | KeyCode::Char('h') => self.focus = CheckPane::Pillars,
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter => self.focus = CheckPane::Rules,
+            KeyCode::Down | KeyCode::Char('j') => match self.focus {
+                CheckPane::Pillars => {
+                    if !self.pillars.is_empty() {
+                        let next = self
+                            .pillar_list
+                            .selected()
+                            .map_or(0, |i| (i + 1) % self.pillars.len());
+                        self.pillar_list.select(Some(next));
+                        self.rule_list.select(None);
+                        self.rebuild_visible_rules(report);
+                    }
+                }
+                CheckPane::Rules => {
+                    if !self.visible_rules.is_empty() {
+                        let next = self
+                            .rule_list
+                            .selected()
+                            .map_or(0, |i| (i + 1) % self.visible_rules.len());
+                        self.rule_list.select(Some(next));
+                    }
+                }
+            },
+            KeyCode::Up | KeyCode::Char('k') => match self.focus {
+                CheckPane::Pillars => {
+                    if !self.pillars.is_empty() {
+                        let prev = self.pillar_list.selected().map_or(0, |i| {
+                            if i == 0 {
+                                self.pillars.len() - 1
+                            } else {
+                                i - 1
+                            }
+                        });
+                        self.pillar_list.select(Some(prev));
+                        self.rule_list.select(None);
+                        self.rebuild_visible_rules(report);
+                    }
+                }
+                CheckPane::Rules => {
+                    if !self.visible_rules.is_empty() {
+                        let prev = self.rule_list.selected().map_or(0, |i| {
+                            if i == 0 {
+                                self.visible_rules.len() - 1
+                            } else {
+                                i - 1
+                            }
+                        });
+                        self.rule_list.select(Some(prev));
+                    }
+                }
+            },
+            KeyCode::Char('/') => self.searching = true,
+            KeyCode::Char('f') => {
+                self.failed_only = !self.failed_only;
+                self.rebuild_visible_rules(report);
+            }
+            KeyCode::Char('s') => {
+                self.sort = self.sort.next();
+                self.rebuild_visible_rules(report);
+            }
+            KeyCode::Char('r') => {
+                self.sort = CheckSort::Default;
+                self.failed_only = false;
+                self.search.clear();
+                self.pillar_list
+                    .select((!self.pillars.is_empty()).then_some(0));
+                self.rule_list.select(None);
+                self.rebuild_visible_rules(report);
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+pub(crate) fn draw_check_body(
+    frame: &mut Frame,
+    area: Rect,
+    report: &CheckReport,
+    state: &mut CheckTuiState,
+) {
+    // Size the left DQ Pillars pane dynamically so `passed/total` and severity badges stay
+    // visible on 80-col terminals while leaving extra width for rule expressions on wide ones.
+    let max_total = state
+        .pillars
+        .iter()
+        .map(PillarRow::total)
+        .max()
+        .unwrap_or(0);
+    let count_w = max_total.to_string().len().max(2);
+    let full_left_w = (2 + 13 + 8 + (2 + 2 * count_w) + 5 + 2) as u16; // 36 cols for <100 rules
+    let left_w = if area.width >= 80 {
+        full_left_w.min(area.width.saturating_sub(24))
+    } else {
+        (area.width.saturating_mul(45) / 100)
+            .max(20)
+            .min(full_left_w)
+            .min(area.width)
+    };
+    let bar_w = if left_w >= full_left_w {
+        8
+    } else if left_w >= full_left_w.saturating_sub(4) {
+        4
+    } else {
+        0
+    };
+
+    let body = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(left_w), Constraint::Min(0)])
+        .split(area);
+
+    // Left pane: 7 DQ Pillars + All
+    let pillar_items: Vec<ListItem> = state
+        .pillars
+        .iter()
+        .map(|p| {
+            let total = p.total();
+            let bar_color = if total == 0 {
+                Color::DarkGray
+            } else if p.failed > 0 {
+                Color::Red
+            } else {
+                Color::Green
+            };
+            let mut spans = vec![Span::raw(format!("{:<12} ", p.label()))];
+            if bar_w > 0 {
+                spans.push(Span::styled(
+                    mini_ratio_bar(p.passed, total, bar_w),
+                    Style::default().fg(bar_color),
+                ));
+                spans.push(Span::raw(" "));
+            }
+            spans.push(Span::raw(format!(
+                "{:>cw$}/{:<cw$}",
+                p.passed,
+                total,
+                cw = count_w
+            )));
+            if let Some(sev) = p.worst_fail_severity {
+                let (tag, col) = severity_tag(sev);
+                spans.push(Span::styled(format!(" {tag}"), Style::default().fg(col)));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+    let pillar_focused = state.focus == CheckPane::Pillars;
+    let pillar_border = if pillar_focused {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default()
+    };
+    let pillar_hl = if pillar_focused {
+        Style::default()
+            .bg(Color::Blue)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().add_modifier(Modifier::REVERSED)
+    };
+    let pillars_widget = List::new(pillar_items)
+        .block(
+            Block::default()
+                .title(" DQ Pillars ")
+                .borders(Borders::ALL)
+                .border_style(pillar_border),
+        )
+        .highlight_style(pillar_hl)
+        .highlight_symbol("▸ ");
+    frame.render_stateful_widget(pillars_widget, body[0], &mut state.pillar_list);
+
+    // Right pane: Rules list + compact Detail card (ensures Rationale fits on 80x24).
+    let right = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(5),
+            Constraint::Length(9.min(area.height / 2)),
+        ])
+        .split(body[1]);
+
+    let rule_items: Vec<ListItem> = state
+        .visible_rules
+        .iter()
+        .map(|&idx| {
+            let r = &report.results[idx];
+            let (st_lbl, st_col) = if r.passed {
+                ("PASS", Color::Green)
+            } else {
+                ("FAIL", Color::Red)
+            };
+            let (sev_lbl, sev_col) = severity_tag(r.severity);
+            ListItem::new(Line::from(vec![
+                Span::styled(st_lbl, Style::default().fg(st_col)),
+                Span::raw(" "),
+                Span::styled(sev_lbl, Style::default().fg(sev_col)),
+                Span::raw(format!(
+                    "  {}  {}",
+                    sanitize_term(&r.column),
+                    sanitize_term(&r.check)
+                )),
+            ]))
+        })
+        .collect();
+    let search_badge = if !state.search.trim().is_empty() {
+        format!(" [/{}]", sanitize_term(state.search.trim()))
+    } else {
+        String::new()
+    };
+    let rules_title = format!(
+        " Rules ({}) — {}{} ",
+        state.visible_rules.len(),
+        state
+            .selected_dimension()
+            .map_or("all", DqDimension::as_str),
+        search_badge
+    );
+    let rule_focused = state.focus == CheckPane::Rules;
+    let rule_border = if rule_focused {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default()
+    };
+    let rule_hl = if rule_focused {
+        Style::default()
+            .bg(Color::Blue)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().add_modifier(Modifier::REVERSED)
+    };
+    let rules_widget = List::new(rule_items)
+        .block(
+            Block::default()
+                .title(rules_title)
+                .borders(Borders::ALL)
+                .border_style(rule_border),
+        )
+        .highlight_style(rule_hl)
+        .highlight_symbol("▸ ");
+    frame.render_stateful_widget(rules_widget, right[0], &mut state.rule_list);
+
+    // Bottom-right detail card
+    let detail_lines = if let Some(sel) = state.rule_list.selected() {
+        if let Some(&idx) = state.visible_rules.get(sel) {
+            let r = &report.results[idx];
+            let (st_lbl, st_col) = if r.passed {
+                ("PASS", Color::Green)
+            } else {
+                ("FAIL", Color::Red)
+            };
+            let (sev_lbl, sev_col) = severity_tag(r.severity);
+            let mut col_line = vec![
+                Span::styled("Column: ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw(sanitize_term(&r.column)),
+            ];
+            if let Some(ev) = r.evaluated_rows {
+                col_line.push(Span::raw("   "));
+                col_line.push(Span::styled(
+                    "Evaluated rows: ",
+                    Style::default().add_modifier(Modifier::BOLD),
+                ));
+                col_line.push(Span::raw(ev.to_string()));
+            }
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled("Status: ", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(st_lbl, Style::default().fg(st_col)),
+                    Span::raw("   "),
+                    Span::styled("Severity: ", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(sev_lbl.trim(), Style::default().fg(sev_col)),
+                    Span::raw("   "),
+                    Span::styled("Pillar: ", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::raw(r.dimension.as_str()),
+                ]),
+                Line::from(col_line),
+                Line::from(vec![
+                    Span::styled("Rule:   ", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::raw(sanitize_term(&r.check)),
+                ]),
+                Line::from(vec![
+                    Span::styled("Detail: ", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::raw(sanitize_term(&r.detail)),
+                ]),
+            ];
+            if let Some(rat) = non_empty(&r.rationale) {
+                if right[1].height >= 12 {
+                    lines.push(Line::from(""));
+                }
+                lines.push(Line::from(vec![
+                    Span::styled("Rationale: ", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::raw(sanitize_term(rat)),
+                ]));
+            }
+            lines
+        } else {
+            vec![Line::from("No rule selected.")]
+        }
+    } else {
+        vec![Line::from("No matching rules for current filters.")]
+    };
+    let detail_widget = Paragraph::new(detail_lines)
+        .block(
+            Block::default()
+                .title(" Rule Details ")
+                .borders(Borders::ALL),
+        )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(detail_widget, right[1]);
+}
+
+pub(crate) fn draw_check_view(
+    frame: &mut Frame,
+    area: Rect,
+    report: &CheckReport,
+    state: &mut CheckTuiState,
+) {
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(8),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    let overall_badge = if report.all_passed {
+        Span::styled(
+            "  PASS",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            format!("  FAIL ({})", report.failed_count),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )
+    };
+    let ruleset_lbl = match (
+        non_empty(&report.ruleset_name),
+        non_empty(&report.ruleset_version),
+    ) {
+        (Some(n), Some(v)) => format!(" | {} v{}", sanitize_term(n), sanitize_term(fmt_version(v))),
+        (Some(n), None) => format!(" | {}", sanitize_term(n)),
+        (None, Some(v)) => format!(" | v{}", sanitize_term(fmt_version(v))),
+        (None, None) => String::new(),
+    };
+    let filter_tag = if state.failed_only {
+        " | failed-only"
+    } else {
+        ""
+    };
+    let header = Paragraph::new(Line::from(vec![
+        Span::styled(
+            " dataslice check ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(format!(
+            "{}{}  [{}/{} passed | sort: {}{}]",
+            sanitize_term(&report.path),
+            ruleset_lbl,
+            report.passed_count,
+            report.results.len(),
+            state.sort.label(),
+            filter_tag,
+        )),
+        overall_badge,
+    ]))
+    .block(Block::default().borders(Borders::ALL));
+    frame.render_widget(header, outer[0]);
+
+    draw_check_body(frame, outer[1], report, state);
+
+    // Footer
+    let footer_line = if state.searching {
+        Line::from(vec![
+            Span::styled(" search: /", Style::default().fg(Color::Yellow)),
+            Span::raw(format!("{}▏", sanitize_term(&state.search))),
+            Span::styled(
+                "   (Enter keep, Esc clear)",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(" Tab/h/l ", Style::default().fg(Color::Cyan)),
+            Span::raw("pane  "),
+            Span::styled(" ↑/↓ j/k ", Style::default().fg(Color::Cyan)),
+            Span::raw("move  "),
+            Span::styled(" / ", Style::default().fg(Color::Cyan)),
+            Span::raw("search  "),
+            Span::styled(" f ", Style::default().fg(Color::Cyan)),
+            Span::raw("failed-only  "),
+            Span::styled(" s ", Style::default().fg(Color::Cyan)),
+            Span::raw("sort  "),
+            Span::styled(" r ", Style::default().fg(Color::Cyan)),
+            Span::raw("reset  "),
+            Span::styled(" q ", Style::default().fg(Color::Cyan)),
+            Span::raw("quit"),
+        ])
+    };
+    frame.render_widget(Paragraph::new(footer_line), outer[2]);
+}
+
+pub fn run_check_tui(report: &CheckReport) -> Result<()> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        anyhow::bail!("--tui requires an interactive terminal (TTY)");
+    }
+    let mut terminal =
+        ratatui::try_init().map_err(|e| anyhow::anyhow!("failed to initialize terminal: {e}"))?;
+    let res = run_check_tui_loop(&mut terminal, report);
+    ratatui::restore();
+    res
+}
+
+fn run_check_tui_loop(terminal: &mut ratatui::DefaultTerminal, report: &CheckReport) -> Result<()> {
+    let mut state = CheckTuiState::new(report);
+    loop {
+        terminal.draw(|frame| {
+            let area = frame.area();
+            draw_check_view(frame, area, report, &mut state);
+        })?;
+
+        if event::poll(Duration::from_millis(200))? {
+            if let Event::Key(key) = event::read()? {
+                if state.handle_key(key, report) {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEvent;
+    use dataslice_core::check::RuleResult;
+
+    fn sample_check_report() -> CheckReport {
+        CheckReport {
+            path: "trades.parquet".to_string(),
+            ruleset_name: Some("Credit IRB".to_string()),
+            ruleset_version: Some("1.0".to_string()),
+            ruleset_description: None,
+            rows: 100,
+            passed_count: 2,
+            failed_count: 2,
+            all_passed: false,
+            dimensions: vec![],
+            results: vec![
+                RuleResult {
+                    column: "trade_id".to_string(),
+                    check: "unique".to_string(),
+                    dimension: DqDimension::Uniqueness,
+                    severity: Severity::Critical,
+                    rationale: Some("Primary key must be unique".to_string()),
+                    evaluated_rows: None,
+                    passed: true,
+                    detail: "all unique".to_string(),
+                },
+                RuleResult {
+                    column: "lgd".to_string(),
+                    check: "max <= 1".to_string(),
+                    dimension: DqDimension::Accuracy,
+                    severity: Severity::High,
+                    rationale: Some("Loss Given Default in [0, 1]".to_string()),
+                    evaluated_rows: Some(40),
+                    passed: false,
+                    detail: "actual max 1.5".to_string(),
+                },
+                RuleResult {
+                    column: "segment".to_string(),
+                    check: "allowed_values".to_string(),
+                    dimension: DqDimension::Validity,
+                    severity: Severity::Medium,
+                    rationale: None,
+                    evaluated_rows: None,
+                    passed: false,
+                    detail: "disallowed value".to_string(),
+                },
+                RuleResult {
+                    column: "as_of_date".to_string(),
+                    check: "max_age_days <= 3".to_string(),
+                    dimension: DqDimension::Timeliness,
+                    severity: Severity::Critical,
+                    rationale: None,
+                    evaluated_rows: None,
+                    passed: true,
+                    detail: "0 days old".to_string(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn check_tui_pillars_filter_sort_and_search() {
+        let report = sample_check_report();
+        let mut st = CheckTuiState::new(&report);
+
+        assert_eq!(st.pillars.len(), 8);
+        assert_eq!(st.pillars[0].dimension, None);
+        assert_eq!(st.pillars[0].passed, 2);
+        assert_eq!(st.pillars[0].failed, 2);
+        assert_eq!(st.pillars[0].worst_fail_severity, Some(Severity::High));
+        assert_eq!(st.visible_rules.len(), 4);
+
+        st.handle_key(KeyEvent::from(KeyCode::Char('f')), &report);
+        assert!(st.failed_only);
+        assert_eq!(st.visible_rules, vec![1, 2]);
+
+        st.handle_key(KeyEvent::from(KeyCode::Char('s')), &report);
+        assert_eq!(st.sort, CheckSort::SeverityDesc);
+        assert_eq!(st.visible_rules, vec![1, 2]);
+
+        st.handle_key(KeyEvent::from(KeyCode::Char('/')), &report);
+        for c in ['L', 'G', 'D'] {
+            st.handle_key(KeyEvent::from(KeyCode::Char(c)), &report);
+        }
+        st.handle_key(KeyEvent::from(KeyCode::Enter), &report);
+        assert_eq!(st.visible_rules, vec![1]);
+
+        st.handle_key(KeyEvent::from(KeyCode::Char('r')), &report);
+        assert!(!st.failed_only);
+        assert_eq!(st.sort, CheckSort::Default);
+        assert!(st.search.is_empty());
+        assert_eq!(st.visible_rules.len(), 4);
+
+        st.handle_key(KeyEvent::from(KeyCode::Down), &report);
+        st.handle_key(KeyEvent::from(KeyCode::Down), &report);
+        assert_eq!(st.selected_dimension(), Some(DqDimension::Validity));
+        assert_eq!(st.visible_rules, vec![2]);
+
+        assert!(st.handle_key(KeyEvent::from(KeyCode::Char('q')), &report));
+    }
+
+    #[test]
+    fn mini_ratio_bar_never_renders_failing_pillar_full() {
+        assert_eq!(mini_ratio_bar(0, 0, 8), "········");
+        assert_eq!(mini_ratio_bar(4, 4, 8), "████████");
+        assert_eq!(mini_ratio_bar(19, 20, 8), "███████░");
+        assert_eq!(mini_ratio_bar(1, 20, 8), "█░░░░░░░");
+    }
+
+    #[test]
+    fn check_tui_renders_unclipped_80x24_zero_rule_and_sanitizes() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut report = sample_check_report();
+        report.results[1].rationale = Some("Keep LGD bounded\x1b]0;bad\x07 [0, 1]".to_string());
+        let mut st = CheckTuiState::new(&report);
+        st.handle_key(KeyEvent::from(KeyCode::Char('l')), &report);
+        st.handle_key(KeyEvent::from(KeyCode::Down), &report);
+        assert_eq!(st.rule_list.selected(), Some(1));
+
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            draw_check_view(f, area, &report, &mut st);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let screen: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("2/4"));
+        assert!(screen.contains("HIGH"));
+        assert!(screen.contains("Evaluated rows: 40"));
+        assert!(screen.contains("Rationale:"));
+        assert!(!screen.contains('\x1b'));
+        assert!(!screen.contains('\x07'));
+
+        // Active search filter badge shown after Enter, Ctrl+U ignored in search mode.
+        st.handle_key(KeyEvent::from(KeyCode::Char('/')), &report);
+        st.handle_key(KeyEvent::from(KeyCode::Char('l')), &report);
+        st.handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &report,
+        );
+        st.handle_key(KeyEvent::from(KeyCode::Char('g')), &report);
+        st.handle_key(KeyEvent::from(KeyCode::Char('d')), &report);
+        st.handle_key(KeyEvent::from(KeyCode::Enter), &report);
+        assert_eq!(st.search, "lgd");
+        term.draw(|f| {
+            let area = f.area();
+            draw_check_view(f, area, &report, &mut st);
+        })
+        .unwrap();
+        let buf2 = term.backend().buffer();
+        let screen2: String = (0..buf2.area.height)
+            .map(|y| {
+                (0..buf2.area.width)
+                    .map(|x| buf2[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen2.contains("[/lgd]"));
+
+        // Reset returns rule_list selection to row 0.
+        st.handle_key(KeyEvent::from(KeyCode::Char('r')), &report);
+        assert_eq!(st.rule_list.selected(), Some(0));
+
+        // Zero-rule report & tiny 20x6 viewport render without panicking.
+        let empty = CheckReport {
+            path: "empty.parquet".to_string(),
+            ruleset_name: None,
+            ruleset_version: None,
+            ruleset_description: None,
+            rows: 0,
+            passed_count: 0,
+            failed_count: 0,
+            all_passed: true,
+            dimensions: vec![],
+            results: vec![],
+        };
+        let mut empty_st = CheckTuiState::new(&empty);
+        let mut tiny = Terminal::new(TestBackend::new(20, 6)).unwrap();
+        tiny.draw(|f| {
+            let area = f.area();
+            draw_check_view(f, area, &empty, &mut empty_st);
+        })
+        .unwrap();
+    }
 }

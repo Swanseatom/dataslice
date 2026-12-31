@@ -450,6 +450,10 @@ enum Commands {
         #[arg(long, value_enum)]
         fail_on_severity: Option<SeverityArg>,
 
+        /// Launch interactive DQ pillar TUI explorer
+        #[arg(long)]
+        tui: bool,
+
         /// Output format (table, json, md, or html)
         #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
         format: OutputFormat,
@@ -748,10 +752,16 @@ fn main() -> Result<()> {
             rules,
             as_of,
             fail_on_severity,
+            tui: use_tui,
             format,
             json,
             prov,
         } => {
+            if use_tui && prov.provenance && prov.manifest.is_none() {
+                anyhow::bail!(
+                    "--provenance is not supported in interactive --tui mode; use --manifest <PATH> to write a sidecar manifest"
+                );
+            }
             let snap = begin_snapshot(&prov, &[("input", &file), ("rules", &rules)])?;
             let ruleset = dataslice_core::check::load_rules(&rules)?;
             let report = dataslice_core::check::check_file_with_options(
@@ -760,14 +770,18 @@ fn main() -> Result<()> {
                 &dataslice_core::check::CheckOptions { as_of },
             )?;
             let provenance = finish_provenance(&prov, "check", snap)?;
-            emit_report(
-                format.resolve(json),
-                &report,
-                provenance.as_ref(),
-                markdown::check_md,
-                html::check_html,
-                render::print_check,
-            )?;
+            if use_tui {
+                tui::run_check_tui(&report)?;
+            } else {
+                emit_report(
+                    format.resolve(json),
+                    &report,
+                    provenance.as_ref(),
+                    markdown::check_md,
+                    html::check_html,
+                    render::print_check,
+                )?;
+            }
             if should_fail_check(&report, fail_on_severity) {
                 std::process::exit(1);
             }
@@ -1248,6 +1262,17 @@ mod tests {
             "--outputs-only",
             "--base-dir",
             "./dossier"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "dataslice",
+            "check",
+            "data.parquet",
+            "--rules",
+            "rules.json",
+            "--tui",
+            "--fail-on-severity",
+            "high"
         ])
         .is_ok());
         assert!(Cli::try_parse_from([
