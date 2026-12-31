@@ -10,6 +10,7 @@ use dataslice_core::provenance::{
 };
 use serde::Serialize;
 
+mod charts;
 mod evidence;
 mod fmt;
 mod html;

@@ -708,6 +708,29 @@ pub fn print_check(report: &CheckReport) -> io::Result<()> {
     write_check(&mut out, report)
 }
 
+fn ratio_bar(passed: usize, total: usize, width: usize) -> String {
+    if total == 0 {
+        return format!("{}   -", "░".repeat(width));
+    }
+    let failed = total.saturating_sub(passed);
+    let frac = (passed as f64 / total as f64).clamp(0.0, 1.0);
+    let mut filled = (frac * width as f64).round() as usize;
+    if failed > 0 && filled >= width {
+        filled = width.saturating_sub(1);
+    } else if passed > 0 && filled == 0 && width > 1 {
+        filled = 1;
+    }
+    let empty = width.saturating_sub(filled);
+    let pct = (frac * 100.0).round() as u32;
+    let pct_disp = if failed > 0 && pct >= 100 { 99 } else { pct };
+    format!(
+        "{}{} {:>3}%",
+        "█".repeat(filled),
+        "░".repeat(empty),
+        pct_disp
+    )
+}
+
 pub fn write_check(out: &mut impl Write, report: &CheckReport) -> io::Result<()> {
     writeln!(
         out,
@@ -749,7 +772,7 @@ pub fn write_check(out: &mut impl Write, report: &CheckReport) -> io::Result<()>
         dim_table
             .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
             .set_content_arrangement(ContentArrangement::Dynamic)
-            .set_header(vec!["Dimension", "Status", "Passed", "Failed"]);
+            .set_header(vec!["Dimension", "Status", "Passed", "Failed", "Pass Rate"]);
         for d in &report.dimensions {
             let status_cell = match d.status {
                 dataslice_core::check::DimensionStatus::Pass => {
@@ -759,11 +782,14 @@ pub fn write_check(out: &mut impl Write, report: &CheckReport) -> io::Result<()>
                     Cell::new(d.status.as_str()).fg(Color::Red)
                 }
             };
+            let total = d.passed.saturating_add(d.failed);
+            let bar = ratio_bar(d.passed, total, 10);
             dim_table.add_row(vec![
                 Cell::new(d.dimension.as_str()),
                 status_cell,
                 Cell::new(d.passed),
                 Cell::new(d.failed),
+                Cell::new(bar),
             ]);
         }
         writeln!(out, "{dim_table}")?;
@@ -974,6 +1000,15 @@ mod tests {
         assert!(text.contains("DQ Dimension Summary"));
         assert!(text.contains("Rule Results"));
         assert!(text.contains("Rationale"));
+    }
+
+    #[test]
+    fn ratio_bar_handles_edges_without_rounding_failures_to_full() {
+        assert_eq!(ratio_bar(0, 0, 10), "░░░░░░░░░░   -");
+        assert_eq!(ratio_bar(0, 5, 10), "░░░░░░░░░░   0%");
+        assert_eq!(ratio_bar(5, 5, 10), "██████████ 100%");
+        assert_eq!(ratio_bar(19, 20, 10), "█████████░  95%");
+        assert_eq!(ratio_bar(199, 200, 10), "█████████░  99%");
     }
 
     #[test]

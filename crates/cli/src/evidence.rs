@@ -340,6 +340,10 @@ mod tests {
         let html_text = fs::read_to_string(out_dir.join("report.html")).unwrap();
         assert!(md_text.contains("streaming (t-digest)"));
         assert!(html_text.contains("streaming (t-digest)"));
+        assert!(html_text.contains("<svg "));
+        assert!(html_text.contains("DQ dimension pass/fail scorecard"));
+        assert!(html_text.contains("PSI drift bar chart"));
+        assert!(html_text.contains("correlation heatmap"));
         assert!(report_json.get("join_check").is_some());
         assert!(report_json.get("corr").is_some());
         assert_eq!(report_json["corr"]["method"], "spearman");
