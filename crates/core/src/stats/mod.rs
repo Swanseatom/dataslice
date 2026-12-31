@@ -573,6 +573,116 @@ pub fn compute_psi(
     Some(psi)
 }
 
+/// Approximate Population Stability Index (PSI) between two `TDigest` sketches.
+///
+/// Builds up to `num_bins` quantile-based bins from `baseline` and evaluates bin
+/// proportions via each digest's CDF, keeping memory bounded regardless of row count.
+pub fn compute_psi_tdigest(
+    baseline: &mut TDigest,
+    current: &mut TDigest,
+    num_bins: usize,
+) -> Option<f64> {
+    baseline.compress();
+    current.compress();
+    if baseline.count() == 0 || current.count() == 0 || num_bins < 2 {
+        return None;
+    }
+
+    let base_min = baseline.min()?;
+    let base_max = baseline.max()?;
+    let mut edges = Vec::with_capacity(num_bins - 1);
+    if base_min < base_max {
+        for i in 1..num_bins {
+            let p = i as f64 / num_bins as f64;
+            if let Some(q) = baseline.quantile(p) {
+                if q < base_max && edges.last().is_none_or(|&prev: &f64| q > prev) {
+                    edges.push(q);
+                }
+            }
+        }
+        if edges.is_empty() {
+            if let Some(below) = baseline.largest_centroid_below(base_max) {
+                edges.push(below);
+            }
+        }
+    }
+
+    let eps = 1e-6_f64;
+    if edges.is_empty() {
+        let same_pct = current.point_mass_fraction(base_min).clamp(eps, 1.0);
+        let diff_pct = (1.0 - same_pct).max(eps);
+        let base_same = 1.0 - eps;
+        let base_diff = eps;
+        return Some(
+            (same_pct - base_same) * (same_pct / base_same).ln()
+                + (diff_pct - base_diff) * (diff_pct / base_diff).ln(),
+        );
+    }
+
+    let mut psi = 0.0_f64;
+    let mut prev_b = 0.0_f64;
+    let mut prev_c = 0.0_f64;
+    for &e in &edges {
+        let cb = baseline.cdf(e);
+        let cc = current.cdf(e);
+        let pb = (cb - prev_b).max(eps);
+        let pc = (cc - prev_c).max(eps);
+        psi += (pc - pb) * (pc / pb).ln();
+        prev_b = cb.max(prev_b);
+        prev_c = cc.max(prev_c);
+    }
+    let pb = (1.0 - prev_b).max(eps);
+    let pc = (1.0 - prev_c).max(eps);
+    psi += (pc - pb) * (pc / pb).ln();
+    Some(psi)
+}
+
+/// Approximate two-sample Kolmogorov-Smirnov statistic `sup |F_a(x) - F_b(x)|`
+/// evaluated over the merged centroid means (plus min/max endpoints) of two `TDigest`s.
+pub fn compute_ks_tdigest(a: &mut TDigest, b: &mut TDigest) -> Option<f64> {
+    a.compress();
+    b.compress();
+    if a.count() == 0 || b.count() == 0 {
+        return None;
+    }
+
+    let mut raw = a.centroid_means();
+    raw.extend(b.centroid_means());
+    if let Some(v) = a.min() {
+        raw.push(v);
+    }
+    if let Some(v) = a.max() {
+        raw.push(v);
+    }
+    if let Some(v) = b.min() {
+        raw.push(v);
+    }
+    if let Some(v) = b.max() {
+        raw.push(v);
+    }
+    // Include left-hand limits (`x.next_down()`) so jump discontinuities at point
+    // masses are evaluated on both sides (exact supremum of the piecewise-linear diff).
+    let mut grid = Vec::with_capacity(raw.len() * 2);
+    for x in raw {
+        let prev = x.next_down();
+        if prev.is_finite() {
+            grid.push(prev);
+        }
+        grid.push(x);
+    }
+    grid.sort_unstable_by(f64::total_cmp);
+    grid.dedup();
+
+    let mut max_diff = 0.0_f64;
+    for x in grid {
+        let diff = (a.cdf(x) - b.cdf(x)).abs();
+        if diff > max_diff {
+            max_diff = diff;
+        }
+    }
+    Some(max_diff)
+}
+
 /// Exact two-sample Kolmogorov-Smirnov statistic `sup |F_a(x) - F_b(x)|`
 /// on two **sorted, non-empty** slices of finite values.
 pub fn compute_ks(sorted_a: &[f64], sorted_b: &[f64]) -> Option<f64> {
@@ -753,6 +863,104 @@ mod tests {
         assert_eq!(sm.std(), Some(0.0));
         assert!(sm.skewness().is_none());
         assert!(sm.excess_kurtosis().is_none());
+    }
+
+    #[test]
+    fn streaming_psi_and_ks_match_exact_on_shifted_and_binary_distributions() {
+        let a: Vec<f64> = (0..2_000).map(|i| i as f64).collect();
+        let b: Vec<f64> = (0..2_000).map(|i| i as f64).collect();
+        let c: Vec<f64> = (0..2_000).map(|i| (i as f64) * 100.0).collect();
+
+        let make = |vals: &[f64]| {
+            let mut td = TDigest::new(150.0);
+            for &v in vals {
+                td.add(v);
+            }
+            td
+        };
+        let mut ta = make(&a);
+        let mut tb = make(&b);
+        let mut tc = make(&c);
+
+        assert!(compute_psi_tdigest(&mut ta, &mut tb, 10).unwrap().abs() < 0.01);
+        assert!(compute_ks_tdigest(&mut ta, &mut tb).unwrap().abs() < 0.01);
+        assert!(compute_psi_tdigest(&mut ta, &mut tc, 10).unwrap() > 1.0);
+        assert!(compute_ks_tdigest(&mut ta, &mut tc).unwrap() > 0.9);
+
+        // Binary flip: both PSI and KS must flag large shift.
+        let mut base_bin = TDigest::new(150.0);
+        let mut curr_bin = TDigest::new(150.0);
+        for _ in 0..50 {
+            base_bin.add(0.0);
+        }
+        for _ in 0..950 {
+            base_bin.add(1.0);
+        }
+        for _ in 0..990 {
+            curr_bin.add(0.0);
+        }
+        for _ in 0..10 {
+            curr_bin.add(1.0);
+        }
+        let psi = compute_psi_tdigest(&mut base_bin, &mut curr_bin, 10).unwrap();
+        let ks = compute_ks_tdigest(&mut base_bin, &mut curr_bin).unwrap();
+        assert!(
+            psi > 1.0,
+            "expected large streaming PSI for binary flip, got {psi}"
+        );
+        assert!(
+            (ks - 0.94).abs() < 1e-6,
+            "expected KS ≈ 0.94 for binary flip, got {ks}"
+        );
+
+        // Constant baseline vs identical constant and shifted constant.
+        let mut c_base = make(&vec![5.0; 1_000]);
+        let mut c_same = make(&vec![5.0; 1_000]);
+        let mut c_diff = make(&vec![6.0; 1_000]);
+        assert!(
+            compute_psi_tdigest(&mut c_base, &mut c_same, 10)
+                .unwrap()
+                .abs()
+                < 1e-5
+        );
+        assert!(compute_psi_tdigest(&mut c_base, &mut c_diff, 10).unwrap() > 10.0);
+
+        // Outlier-perturbed binary: 1 row out of 1,000 changed from 2.0 -> 1.0 must NOT spike PSI or KS!
+        let mut ob_l = make(&[vec![0.0; 500], vec![1.0; 499], vec![2.0; 1]].concat());
+        let mut ob_r = make(&[vec![0.0; 500], vec![1.0; 500]].concat());
+        let ob_psi = compute_psi_tdigest(&mut ob_l, &mut ob_r, 10).unwrap();
+        let ob_ks = compute_ks_tdigest(&mut ob_l, &mut ob_r).unwrap();
+        assert!(
+            ob_psi < 0.01,
+            "1-row outlier perturbation must not spike PSI, got {ob_psi}"
+        );
+        assert!(
+            (ob_ks - 0.001).abs() < 1e-6,
+            "1-row outlier perturbation must yield KS ≈ 0.001, got {ob_ks}"
+        );
+
+        // Ternary vs binary (45% mass shifted from 0.5 -> 1.0): KS == 0.45, PSI > 1.0.
+        let mut tern = make(&[vec![0.0; 50], vec![0.5; 450], vec![1.0; 500]].concat());
+        let mut bin2 = make(&[vec![0.0; 50], vec![1.0; 950]].concat());
+        let t_ks = compute_ks_tdigest(&mut tern, &mut bin2).unwrap();
+        let t_psi = compute_psi_tdigest(&mut tern, &mut bin2, 10).unwrap();
+        assert!(
+            (t_ks - 0.45).abs() < 1e-6,
+            "expected KS ≈ 0.45 for ternary vs binary, got {t_ks}"
+        );
+        assert!(
+            t_psi > 1.0,
+            "expected PSI > 1.0 for ternary vs binary, got {t_psi}"
+        );
+
+        // Left-hand limit check: Uniform[0, 100] vs Constant(51.0) -> sup at 51.0^- ≈ 0.51.
+        let mut unif = make(&(0..=1_000).map(|i| i as f64 / 10.0).collect::<Vec<_>>());
+        let mut pt = make(&vec![51.0; 1_000]);
+        let pt_ks = compute_ks_tdigest(&mut unif, &mut pt).unwrap();
+        assert!(
+            pt_ks >= 0.50,
+            "expected left-hand-limit KS >= 0.50, got {pt_ks}"
+        );
     }
 
     #[test]

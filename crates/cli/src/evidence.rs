@@ -176,11 +176,14 @@ pub fn run_evidence(args: &EvidenceArgs<'_>) -> Result<EvidenceOutcome> {
         },
     )?;
     let diff_report = match args.baseline {
-        Some(baseline) => Some(diff::diff_files(
+        Some(baseline) => Some(diff::diff_files_with_options(
             baseline,
             args.file,
-            args.key,
-            args.date_col,
+            &diff::DiffOptions {
+                key: args.key,
+                date_col: args.date_col,
+                streaming: args.streaming,
+            },
         )?),
         None => None,
     };
@@ -332,6 +335,11 @@ mod tests {
             "report.json and manifest.json run_id must match"
         );
         assert_eq!(report_json["profile"]["streaming"], true);
+        assert_eq!(report_json["diff"]["streaming"], true);
+        let md_text = fs::read_to_string(out_dir.join("report.md")).unwrap();
+        let html_text = fs::read_to_string(out_dir.join("report.html")).unwrap();
+        assert!(md_text.contains("streaming (t-digest)"));
+        assert!(html_text.contains("streaming (t-digest)"));
         assert!(report_json.get("join_check").is_some());
         assert!(report_json.get("corr").is_some());
         assert_eq!(report_json["corr"]["method"], "spearman");

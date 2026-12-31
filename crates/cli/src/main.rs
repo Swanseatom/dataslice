@@ -212,6 +212,23 @@ fn should_stream(path: &Path, explicit_streaming: bool, threshold_mb: u64) -> bo
         .unwrap_or(false)
 }
 
+fn should_stream_pair(
+    left: &Path,
+    right: &Path,
+    explicit_streaming: bool,
+    threshold_mb: u64,
+) -> bool {
+    if explicit_streaming {
+        return true;
+    }
+    if threshold_mb == 0 {
+        return false;
+    }
+    let left_bytes = dataslice_core::io::estimate_numeric_memory_bytes(left).unwrap_or(0);
+    let right_bytes = dataslice_core::io::estimate_numeric_memory_bytes(right).unwrap_or(0);
+    left_bytes.saturating_add(right_bytes) >= threshold_mb.saturating_mul(1_024 * 1_024)
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "dataslice",
@@ -325,6 +342,14 @@ enum Commands {
         /// Optional date/timestamp column for coverage drift
         #[arg(long)]
         date_col: Option<String>,
+
+        /// Force bounded-memory streaming quantiles/PSI/KS (t-digest) for numeric columns
+        #[arg(long)]
+        streaming: bool,
+
+        /// Auto-enable streaming mode when combined left+right estimated numeric memory >= N MB (0 disables auto-streaming)
+        #[arg(long, default_value_t = DEFAULT_STREAMING_THRESHOLD_MB)]
+        streaming_threshold_mb: u64,
 
         /// Fail with non-zero exit code if schema changes
         #[arg(long)]
@@ -487,7 +512,7 @@ enum Commands {
         #[arg(long)]
         date_col: Option<String>,
 
-        /// Use bounded-memory streaming t-digest mode for numeric profiling
+        /// Use bounded-memory streaming t-digest mode for numeric profiling and baseline diff
         #[arg(long)]
         streaming: bool,
 
@@ -602,6 +627,8 @@ fn main() -> Result<()> {
             right,
             key,
             date_col,
+            streaming,
+            streaming_threshold_mb,
             fail_on_schema_change,
             fail_on_psi,
             tui: use_tui,
@@ -614,12 +641,17 @@ fn main() -> Result<()> {
                     "--provenance is not supported in interactive --tui mode; use --manifest <PATH> to write a sidecar manifest"
                 );
             }
+            let use_streaming =
+                should_stream_pair(&left, &right, streaming, streaming_threshold_mb);
             let snap = begin_snapshot(&prov, &[("left", &left), ("right", &right)])?;
-            let report = dataslice_core::diff::diff_files(
+            let report = dataslice_core::diff::diff_files_with_options(
                 &left,
                 &right,
-                key.as_deref(),
-                date_col.as_deref(),
+                &dataslice_core::diff::DiffOptions {
+                    key: key.as_deref(),
+                    date_col: date_col.as_deref(),
+                    streaming: use_streaming,
+                },
             )?;
             let provenance = finish_provenance(&prov, "diff", snap)?;
             if use_tui {
@@ -813,7 +845,10 @@ fn main() -> Result<()> {
             as_of,
             fail_on_severity,
         } => {
-            let use_streaming = should_stream(&file, streaming, streaming_threshold_mb);
+            let use_streaming = match baseline.as_deref() {
+                Some(b) => should_stream_pair(b, &file, streaming, streaming_threshold_mb),
+                None => should_stream(&file, streaming, streaming_threshold_mb),
+            };
             let outcome = evidence::run_evidence(&evidence::EvidenceArgs {
                 file: &file,
                 rules: &rules,
@@ -1045,6 +1080,41 @@ mod tests {
             "--streaming",
         ])
         .is_ok());
+
+        // --streaming and --streaming-threshold-mb on `diff`
+        let parsed = Cli::try_parse_from([
+            "dataslice",
+            "diff",
+            "left.parquet",
+            "right.parquet",
+            "--streaming",
+            "--streaming-threshold-mb",
+            "128",
+        ])
+        .unwrap();
+        match parsed.command {
+            Commands::Diff {
+                streaming,
+                streaming_threshold_mb,
+                ..
+            } => {
+                assert!(streaming);
+                assert_eq!(streaming_threshold_mb, 128);
+            }
+            _ => panic!("expected Diff command"),
+        }
+        assert!(should_stream_pair(
+            Path::new("nonexistent_a.parquet"),
+            Path::new("nonexistent_b.parquet"),
+            true,
+            0
+        ));
+        assert!(!should_stream_pair(
+            Path::new("nonexistent_a.parquet"),
+            Path::new("nonexistent_b.parquet"),
+            false,
+            0
+        ));
 
         // --lookup / --on / --fail-on-fanout pairings
         assert!(Cli::try_parse_from([

@@ -14,12 +14,15 @@ use serde::Serialize;
 
 use crate::arrow_ext::format_epoch_days;
 use crate::io::{open_batches, open_batches_projected};
+use crate::stats::tdigest::TDigest;
 use crate::stats::{
-    compute_ks, compute_psi, detect_scale_shift, summarize_numeric, NonFiniteCounts,
+    compute_ks, compute_ks_tdigest, compute_psi, compute_psi_tdigest, detect_scale_shift,
+    summarize_numeric, summarize_numeric_streaming, NonFiniteCounts, StreamingMoments,
 };
 use crate::{Error, Result};
 
 const DEFAULT_PSI_BINS: usize = 10;
+const DEFAULT_TDIGEST_COMPRESSION: f64 = 150.0;
 const MAX_CATEGORICAL_DISTINCT: usize = 1_001;
 const MS_PER_DAY: i64 = 86_400_000;
 const FLOAT_REL_TOL: f64 = 1e-6;
@@ -109,6 +112,13 @@ pub struct RestatementReport {
     pub column_changes: Vec<ColumnRestatement>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct DiffOptions<'a> {
+    pub key: Option<&'a str>,
+    pub date_col: Option<&'a str>,
+    pub streaming: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DiffReport {
     pub left_path: String,
@@ -117,6 +127,7 @@ pub struct DiffReport {
     pub right_rows: usize,
     pub row_delta: i64,
     pub row_delta_pct: f64,
+    pub streaming: bool,
     pub schema_diff: SchemaDiff,
     pub numeric_drifts: Vec<NumericDrift>,
     pub category_drifts: Vec<CategoryDrift>,
@@ -216,10 +227,36 @@ impl CellVal {
     }
 }
 
+enum NumericAcc {
+    Exact(Vec<f64>),
+    Streaming {
+        digest: TDigest,
+        moments: StreamingMoments,
+    },
+}
+
 struct NumericBuf {
     nulls: usize,
-    finite: Vec<f64>,
+    acc: NumericAcc,
     non_finite: NonFiniteCounts,
+}
+
+impl NumericBuf {
+    fn new(streaming: bool) -> Self {
+        let acc = if streaming {
+            NumericAcc::Streaming {
+                digest: TDigest::new(DEFAULT_TDIGEST_COMPRESSION),
+                moments: StreamingMoments::default(),
+            }
+        } else {
+            NumericAcc::Exact(Vec::new())
+        };
+        Self {
+            nulls: 0,
+            acc,
+            non_finite: NonFiniteCounts::default(),
+        }
+    }
 }
 
 struct CatBuf {
@@ -246,7 +283,13 @@ fn push_num(v: f64, buf: &mut NumericBuf) {
             buf.non_finite.neg_inf += 1;
         }
     } else {
-        buf.finite.push(v);
+        match &mut buf.acc {
+            NumericAcc::Exact(finite) => finite.push(v),
+            NumericAcc::Streaming { digest, moments } => {
+                digest.add(v);
+                moments.push(v);
+            }
+        }
     }
 }
 
@@ -494,6 +537,7 @@ fn read_dataset(
     date_col: Option<&str>,
     key_col: Option<&str>,
     compare_cols: &[String],
+    streaming: bool,
 ) -> Result<DatasetData> {
     let mut wanted: Vec<&str> = Vec::new();
     for name in common_numeric {
@@ -535,16 +579,7 @@ fn read_dataset(
 
     let mut numeric: HashMap<String, NumericBuf> = num_indices
         .iter()
-        .map(|(name, _)| {
-            (
-                name.clone(),
-                NumericBuf {
-                    nulls: 0,
-                    finite: Vec::new(),
-                    non_finite: NonFiniteCounts::default(),
-                },
-            )
-        })
+        .map(|(name, _)| (name.clone(), NumericBuf::new(streaming)))
         .collect();
     let mut categorical: HashMap<String, CatBuf> = cat_indices
         .iter()
@@ -572,7 +607,7 @@ fn read_dataset(
         for (name, idx) in &num_indices {
             let col = batch.column(*idx);
             let buf = numeric.get_mut(name).unwrap();
-            buf.nulls += col.null_count();
+            buf.nulls += col.logical_null_count();
             for row in 0..n {
                 if let Some(v) = extract_num(col.as_ref(), row) {
                     push_num(v, buf);
@@ -709,6 +744,26 @@ pub fn diff_files(
     key: Option<&str>,
     date_col: Option<&str>,
 ) -> Result<DiffReport> {
+    diff_files_with_options(
+        left,
+        right,
+        &DiffOptions {
+            key,
+            date_col,
+            streaming: false,
+        },
+    )
+}
+
+pub fn diff_files_with_options(
+    left: &Path,
+    right: &Path,
+    options: &DiffOptions<'_>,
+) -> Result<DiffReport> {
+    let key = options.key;
+    let date_col = options.date_col;
+    let streaming = options.streaming;
+
     let left_schema = open_batches(left)?.schema;
     let right_schema = open_batches(right)?.schema;
 
@@ -756,6 +811,7 @@ pub fn diff_files(
                 date_col,
                 key,
                 &compare_cols,
+                streaming,
             )
         },
         || {
@@ -766,6 +822,7 @@ pub fn diff_files(
                 date_col,
                 key,
                 &compare_cols,
+                streaming,
             )
         },
     );
@@ -795,7 +852,7 @@ pub fn diff_files(
 
     let numeric_drifts: Vec<NumericDrift> = numeric_pairs
         .into_par_iter()
-        .map(|(column, mut l, mut r)| {
+        .map(|(column, l, r)| {
             let left_null_pct = if left_rows > 0 {
                 (l.nulls as f64 / left_rows as f64) * 100.0
             } else {
@@ -808,11 +865,32 @@ pub fn diff_files(
             };
             let null_pct_delta = right_null_pct - left_null_pct;
 
-            let l_summary = summarize_numeric(&mut l.finite, l.non_finite);
-            let r_summary = summarize_numeric(&mut r.finite, r.non_finite);
-
-            let psi = compute_psi(&l.finite, &r.finite, DEFAULT_PSI_BINS);
-            let ks = compute_ks(&l.finite, &r.finite);
+            let (l_summary, r_summary, psi, ks) = match (l.acc, r.acc) {
+                (NumericAcc::Exact(mut lf), NumericAcc::Exact(mut rf)) => {
+                    let ls = summarize_numeric(&mut lf, l.non_finite);
+                    let rs = summarize_numeric(&mut rf, r.non_finite);
+                    let psi = compute_psi(&lf, &rf, DEFAULT_PSI_BINS);
+                    let ks = compute_ks(&lf, &rf);
+                    (ls, rs, psi, ks)
+                }
+                (
+                    NumericAcc::Streaming {
+                        mut digest,
+                        moments: lm,
+                    },
+                    NumericAcc::Streaming {
+                        digest: mut rd,
+                        moments: rm,
+                    },
+                ) => {
+                    let psi = compute_psi_tdigest(&mut digest, &mut rd, DEFAULT_PSI_BINS);
+                    let ks = compute_ks_tdigest(&mut digest, &mut rd);
+                    let ls = summarize_numeric_streaming(digest, &lm, l.non_finite, &[]);
+                    let rs = summarize_numeric_streaming(rd, &rm, r.non_finite, &[]);
+                    (ls, rs, psi, ks)
+                }
+                _ => unreachable!("left and right diff accumulators always use the same mode"),
+            };
             let scale_shift_ratio = detect_scale_shift(&l_summary, &r_summary);
 
             let total_finite_loss = l_summary.finite_count > 0 && r_summary.finite_count == 0;
@@ -1025,6 +1103,7 @@ pub fn diff_files(
         right_rows,
         row_delta,
         row_delta_pct,
+        streaming,
         schema_diff,
         numeric_drifts,
         category_drifts,
@@ -1137,6 +1216,110 @@ mod tests {
             .find(|c| c.column == "ead")
             .unwrap();
         assert_eq!(ead_rest.changed_rows, 1);
+
+        let _ = std::fs::remove_file(&left_path);
+        let _ = std::fs::remove_file(&right_path);
+    }
+
+    #[test]
+    fn streaming_diff_agrees_with_exact_diff() {
+        let dir = std::env::temp_dir();
+        let left_path = dir.join("dataslice_sdiff_left.parquet");
+        let right_path = dir.join("dataslice_sdiff_right.parquet");
+
+        let n = 1_500usize;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("spread", DataType::Float64, false),
+            Field::new("pnl", DataType::Float64, true),
+            Field::new("gone", DataType::Float64, true),
+        ]));
+        let l_spread: Vec<f64> = (1..=n).map(|i| i as f64 * 0.001).collect();
+        let r_spread: Vec<f64> = (1..=n).map(|i| i as f64 * 0.1).collect(); // 100x scale shift
+        let l_pnl: Vec<Option<f64>> = (0..n).map(|i| Some((i as f64) - 750.0)).collect();
+        let r_pnl: Vec<Option<f64>> = (0..n).map(|i| Some((i as f64) - 745.0)).collect();
+        let l_gone: Vec<Option<f64>> = (0..n).map(|i| Some(i as f64)).collect();
+        let r_gone: Vec<Option<f64>> = vec![None; n];
+
+        let b1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Float64Array::from(l_spread)),
+                Arc::new(Float64Array::from(l_pnl)),
+                Arc::new(Float64Array::from(l_gone)),
+            ],
+        )
+        .unwrap();
+        let b2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Float64Array::from(r_spread)),
+                Arc::new(Float64Array::from(r_pnl)),
+                Arc::new(Float64Array::from(r_gone)),
+            ],
+        )
+        .unwrap();
+        write_pq(&left_path, schema.clone(), &b1);
+        write_pq(&right_path, schema, &b2);
+
+        let exact = diff_files_with_options(
+            &left_path,
+            &right_path,
+            &DiffOptions {
+                key: None,
+                date_col: None,
+                streaming: false,
+            },
+        )
+        .unwrap();
+        let stream = diff_files_with_options(
+            &left_path,
+            &right_path,
+            &DiffOptions {
+                key: None,
+                date_col: None,
+                streaming: true,
+            },
+        )
+        .unwrap();
+
+        assert!(!exact.streaming);
+        assert!(stream.streaming);
+        assert!(stream.has_total_finite_loss());
+        assert_eq!(
+            exact.has_total_finite_loss(),
+            stream.has_total_finite_loss()
+        );
+
+        for name in ["spread", "pnl", "gone"] {
+            let e = exact
+                .numeric_drifts
+                .iter()
+                .find(|d| d.column == name)
+                .unwrap();
+            let s = stream
+                .numeric_drifts
+                .iter()
+                .find(|d| d.column == name)
+                .unwrap();
+            assert_eq!(e.total_finite_loss, s.total_finite_loss);
+            assert!((e.null_pct_delta - s.null_pct_delta).abs() < 1e-9);
+            if let (Some(em), Some(sm)) = (e.left_mean, s.left_mean) {
+                assert!((em - sm).abs() < 1e-9);
+            }
+            if let (Some(ep), Some(sp)) = (e.psi, s.psi) {
+                assert!(
+                    (ep - sp).abs() < 0.15,
+                    "{name}: exact psi={ep} stream psi={sp}"
+                );
+            }
+            if let (Some(ek), Some(sk)) = (e.ks, s.ks) {
+                assert!(
+                    (ek - sk).abs() < 0.05,
+                    "{name}: exact ks={ek} stream ks={sk}"
+                );
+            }
+            assert_eq!(e.scale_shift_ratio.is_some(), s.scale_shift_ratio.is_some());
+        }
 
         let _ = std::fs::remove_file(&left_path);
         let _ = std::fs::remove_file(&right_path);

@@ -589,6 +589,7 @@ fn run_diff_tui_loop(terminal: &mut ratatui::DefaultTerminal, report: &DiffRepor
             } else {
                 Span::styled("  schema ok", Style::default().fg(Color::Green))
             };
+            let mode = if report.streaming { " [streaming]" } else { "" };
             let header = Paragraph::new(Line::from(vec![
                 Span::styled(
                     " dataslice diff ",
@@ -597,9 +598,10 @@ fn run_diff_tui_loop(terminal: &mut ratatui::DefaultTerminal, report: &DiffRepor
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(format!(
-                    "{} -> {}  [rows {} -> {} ({:+.1}%) | sort: {}]",
+                    "{} -> {}{}  [rows {} -> {} ({:+.1}%) | sort: {}]",
                     report.left_path,
                     report.right_path,
+                    mode,
                     report.left_rows,
                     report.right_rows,
                     report.row_delta_pct,

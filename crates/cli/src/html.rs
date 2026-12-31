@@ -232,8 +232,13 @@ pub fn diff_html(report: &DiffReport) -> String {
 }
 
 pub(crate) fn diff_body_html(report: &DiffReport) -> String {
+    let mode = if report.streaming {
+        " | Mode: streaming (t-digest)"
+    } else {
+        ""
+    };
     let mut b = format!(
-        "<h1>dataslice diff: <code>{}</code> &rarr; <code>{}</code></h1><div class=\"meta\">Rows: {} &rarr; {} ({:+} | {:+.1}%)</div>",
+        "<h1>dataslice diff: <code>{}</code> &rarr; <code>{}</code></h1><div class=\"meta\">Rows: {} &rarr; {} ({:+} | {:+.1}%){mode}</div>",
         esc(&report.left_path),
         esc(&report.right_path),
         report.left_rows,
