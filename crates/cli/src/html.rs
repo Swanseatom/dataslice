@@ -1,3 +1,4 @@
+use crate::charts;
 use crate::fmt::{fmt_num, fmt_version, non_empty};
 use dataslice_core::check::{CheckReport, RulesListReport};
 use dataslice_core::corr::{CorrMethod, CorrReport};
@@ -45,7 +46,15 @@ pub(crate) fn wrap_page(title: &str, body: &str) -> String {
   .fail {{ background: #fee2e2; color: #991b1b; }}
   .warn {{ background: #fef3c7; color: #92400e; }}
   ul.warns {{ padding-left: 1.2rem; }}
-  @media print {{ :root {{ color-scheme: light; }} body {{ margin: 0; max-width: none; }} }}
+  .chart-wrap {{ margin: 0.75rem 0 1rem; overflow-x: auto; }}
+  .chart-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 0.75rem; margin: 0.75rem 0 1rem; }}
+  .chart-card {{ margin: 0; border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 6px; padding: 0.4rem; background: color-mix(in srgb, currentColor 4%, transparent); break-inside: avoid; }}
+  .chart {{ width: 100%; height: auto; display: block; max-width: 720px; print-color-adjust: exact; -webkit-print-color-adjust: exact; }}
+  .chart-title {{ font-size: 12px; font-weight: 600; fill: currentColor; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
+  .chart-label {{ font-size: 11px; fill: currentColor; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
+  .chart-val {{ font-size: 11px; fill: color-mix(in srgb, currentColor 82%, transparent); font-variant-numeric: tabular-nums; }}
+  .chart-axis {{ font-size: 10px; fill: color-mix(in srgb, currentColor 68%, transparent); font-variant-numeric: tabular-nums; }}
+  @media print {{ :root {{ color-scheme: light; }} body {{ margin: 0; max-width: none; }} .chart-wrap {{ overflow: visible; break-inside: avoid; }} .chart-card {{ break-inside: avoid; }} }}
 </style>
 </head>
 <body>
@@ -152,6 +161,8 @@ pub(crate) fn profile_body_html(report: &ProfileReport) -> String {
         }
         b.push_str("</tbody></table>");
     }
+
+    b.push_str(&charts::profile_histograms_html(report));
 
     if let Some(dc) = &report.date_coverage {
         b.push_str(&format!(
@@ -277,7 +288,9 @@ pub(crate) fn diff_body_html(report: &DiffReport) -> String {
     }
 
     if !report.numeric_drifts.is_empty() {
-        b.push_str("<h2>Numeric Drift</h2><table><thead><tr><th>Column</th><th class=\"num\">Null Δ</th><th>p50 (L &rarr; R)</th><th class=\"num\">PSI</th><th class=\"num\">KS</th><th>Flags</th></tr></thead><tbody>");
+        b.push_str("<h2>Numeric Drift</h2>");
+        b.push_str(&charts::psi_bars_svg(&report.numeric_drifts));
+        b.push_str("<table><thead><tr><th>Column</th><th class=\"num\">Null Δ</th><th>p50 (L &rarr; R)</th><th class=\"num\">PSI</th><th class=\"num\">KS</th><th>Flags</th></tr></thead><tbody>");
         for d in &report.numeric_drifts {
             let flags = if d.flags.is_empty() {
                 "-".to_string()
@@ -447,6 +460,7 @@ pub(crate) fn corr_body_html(report: &CorrReport) -> String {
         b.push_str("<p>No correlated numeric column pairs.</p>");
         return b;
     }
+    b.push_str(&charts::corr_heatmap_svg(report));
     b.push_str(&format!(
         "<table><thead><tr><th>Column A</th><th>Column B</th><th class=\"num\">{label}</th><th class=\"num\">n</th></tr></thead><tbody>"
     ));
@@ -538,7 +552,10 @@ pub(crate) fn check_body_html(report: &CheckReport) -> String {
     }
 
     if !report.dimensions.is_empty() {
-        b.push_str("<h2>DQ Dimension Summary</h2><table><thead><tr><th>Dimension</th><th>Status</th><th class=\"num\">Passed</th><th class=\"num\">Failed</th></tr></thead><tbody>");
+        b.push_str("<h2>DQ Dimension Summary</h2>");
+        b.push_str(&charts::dq_pillars_svg(&report.dimensions));
+        b.push_str(&charts::dq_severity_svg(&report.results));
+        b.push_str("<table><thead><tr><th>Dimension</th><th>Status</th><th class=\"num\">Passed</th><th class=\"num\">Failed</th></tr></thead><tbody>");
         for d in &report.dimensions {
             let badge = match d.status {
                 dataslice_core::check::DimensionStatus::Pass => {
