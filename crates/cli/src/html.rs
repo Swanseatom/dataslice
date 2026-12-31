@@ -1,5 +1,5 @@
 use crate::fmt::{fmt_num, fmt_version, non_empty};
-use dataslice_core::check::CheckReport;
+use dataslice_core::check::{CheckReport, RulesListReport};
 use dataslice_core::corr::{CorrMethod, CorrReport};
 use dataslice_core::diff::DiffReport;
 use dataslice_core::join::JoinCheckReport;
@@ -620,6 +620,33 @@ pub fn verify_html(report: &VerifyReport) -> String {
     wrap_page("dataslice verify", &b)
 }
 
+pub fn rules_list_html(report: &RulesListReport) -> String {
+    let mut b = format!(
+        "<h1>dataslice rules list: <code>{}</code></h1><div class=\"meta\">Templates: {}</div>",
+        esc(&report.directory),
+        report.templates.len()
+    );
+    if report.templates.is_empty() {
+        b.push_str("<p>No <code>.json</code> rule packs found.</p>");
+        return wrap_page("dataslice rules list", &b);
+    }
+    b.push_str("<table><thead><tr><th>Path</th><th>Name</th><th>Version</th><th class=\"num\">Rules</th><th>Description</th></tr></thead><tbody>");
+    for t in &report.templates {
+        let ver = non_empty(&t.version)
+            .map(|v| format!("v{}", esc(fmt_version(v))))
+            .unwrap_or_else(|| "-".to_string());
+        b.push_str(&format!(
+            "<tr><td><code>{}</code></td><td>{}</td><td>{ver}</td><td class=\"num\">{}</td><td>{}</td></tr>",
+            esc(&t.path),
+            esc(non_empty(&t.name).unwrap_or("-")),
+            t.rule_count,
+            esc(non_empty(&t.description).unwrap_or("-")),
+        ));
+    }
+    b.push_str("</tbody></table>");
+    wrap_page("dataslice rules list", &b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,6 +690,7 @@ mod tests {
                     dimension: DqDimension::Uniqueness,
                     severity: Severity::Critical,
                     rationale: rationale.map(str::to_string),
+                    evaluated_rows: None,
                     passed: true,
                     detail: "all unique".to_string(),
                 },
@@ -672,6 +700,7 @@ mod tests {
                     dimension: DqDimension::Validity,
                     severity: Severity::High,
                     rationale: None,
+                    evaluated_rows: None,
                     passed: false,
                     detail: "actual max 1.2".to_string(),
                 },
@@ -743,5 +772,33 @@ mod tests {
         assert!(!h.contains("<script>"));
         assert!(!h.contains("<img onerror=1>"));
         assert!(h.contains("SIZE_MISMATCH"));
+    }
+
+    #[test]
+    fn rules_list_html_escapes_and_handles_empty() {
+        use dataslice_core::check::{RulePackSummary, RulesListReport};
+        let empty = RulesListReport {
+            directory: "rules<b>".to_string(),
+            templates: vec![],
+        };
+        let eh = rules_list_html(&empty);
+        assert!(eh.contains("rules&lt;b&gt;"));
+        assert!(eh.contains("No <code>.json</code> rule packs found."));
+
+        let populated = RulesListReport {
+            directory: "rules".to_string(),
+            templates: vec![RulePackSummary {
+                path: "rules/a\"1.json".to_string(),
+                name: Some("<script>x</script>".to_string()),
+                version: Some("v2.0".to_string()),
+                description: Some("a & b".to_string()),
+                rule_count: 3,
+            }],
+        };
+        let ph = rules_list_html(&populated);
+        assert!(!ph.contains("<script>"));
+        assert!(ph.contains("<td>v2.0</td>"));
+        assert!(!ph.contains("vv2.0"));
+        assert!(ph.contains("a &amp; b"));
     }
 }

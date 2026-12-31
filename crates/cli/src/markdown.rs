@@ -1,5 +1,5 @@
 use crate::fmt::{fmt_num, fmt_version, non_empty};
-use dataslice_core::check::CheckReport;
+use dataslice_core::check::{CheckReport, RulesListReport};
 use dataslice_core::corr::{CorrMethod, CorrReport};
 use dataslice_core::diff::DiffReport;
 use dataslice_core::join::JoinCheckReport;
@@ -585,6 +585,34 @@ pub fn verify_md(report: &VerifyReport) -> String {
     out
 }
 
+pub fn rules_list_md(report: &RulesListReport) -> String {
+    let mut out = format!(
+        "## dataslice rules list: {}\n\n- **Templates:** {}\n\n",
+        md_code(&report.directory),
+        report.templates.len()
+    );
+    if report.templates.is_empty() {
+        out.push_str("- No `.json` rule packs found.\n");
+        return out;
+    }
+    out.push_str(
+        "| Path | Name | Version | Rules | Description |\n| :--- | :--- | :--- | ---: | :--- |\n",
+    );
+    for t in &report.templates {
+        let ver = non_empty(&t.version)
+            .map(|v| format!("v{}", md_cell(fmt_version(v))))
+            .unwrap_or_else(|| "-".to_string());
+        out.push_str(&format!(
+            "| {} | {} | {ver} | {} | {} |\n",
+            md_code(&t.path),
+            md_cell(non_empty(&t.name).unwrap_or("-")),
+            t.rule_count,
+            md_cell(non_empty(&t.description).unwrap_or("-")),
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,6 +656,7 @@ mod tests {
                     dimension: DqDimension::Uniqueness,
                     severity: Severity::Critical,
                     rationale: rationale.map(str::to_string),
+                    evaluated_rows: None,
                     passed: true,
                     detail: "all unique".to_string(),
                 },
@@ -637,6 +666,7 @@ mod tests {
                     dimension: DqDimension::Validity,
                     severity: Severity::High,
                     rationale: None,
+                    evaluated_rows: None,
                     passed: false,
                     detail: "actual min -1".to_string(),
                 },
@@ -772,5 +802,33 @@ mod tests {
         assert!(md.contains("``m`.json``"));
         assert!(md.contains("`report\\\\\\|<script>`"));
         assert!(md.contains("\\[x\\](javascript:alert(1))"));
+    }
+
+    #[test]
+    fn rules_list_md_escapes_and_handles_empty() {
+        use dataslice_core::check::{RulePackSummary, RulesListReport};
+        let empty = RulesListReport {
+            directory: "rules`dir".to_string(),
+            templates: vec![],
+        };
+        let emd = rules_list_md(&empty);
+        assert!(emd.contains("``rules`dir``"));
+        assert!(emd.contains("No `.json` rule packs found."));
+
+        let populated = RulesListReport {
+            directory: "rules".to_string(),
+            templates: vec![RulePackSummary {
+                path: "rules/a\\|<script>.json".to_string(),
+                name: Some("Credit | [Link](javascript:1)".to_string()),
+                version: Some("v1.0".to_string()),
+                description: Some("Desc\nLine2".to_string()),
+                rule_count: 5,
+            }],
+        };
+        let pmd = rules_list_md(&populated);
+        assert!(pmd.contains("`rules/a\\\\\\|<script>.json`"));
+        assert!(pmd.contains("Credit \\| \\[Link\\](javascript:1)"));
+        assert!(pmd.contains("| v1.0 | 5 | Desc Line2 |"));
+        assert!(!pmd.contains("vv1.0"));
     }
 }

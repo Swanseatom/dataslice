@@ -2,7 +2,7 @@ use std::io::{self, IsTerminal, Write};
 
 use crate::fmt::{fmt_num, fmt_version, non_empty, sanitize_term};
 use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, Color, ContentArrangement, Table};
-use dataslice_core::check::CheckReport;
+use dataslice_core::check::{CheckReport, RulesListReport};
 use dataslice_core::corr::CorrReport;
 use dataslice_core::diff::DiffReport;
 use dataslice_core::join::JoinCheckReport;
@@ -876,6 +876,54 @@ pub fn write_verify(out: &mut impl Write, report: &VerifyReport) -> io::Result<(
     Ok(())
 }
 
+pub fn print_rules_list(report: &RulesListReport) -> io::Result<()> {
+    let mut out = io::stdout();
+    write_rules_list(&mut out, report)
+}
+
+pub fn write_rules_list(out: &mut impl Write, report: &RulesListReport) -> io::Result<()> {
+    writeln!(
+        out,
+        "{} {}  [{} template(s)]",
+        "dataslice rules list".bold().cyan(),
+        sanitize_term(&report.directory).bold(),
+        report.templates.len(),
+    )?;
+    if report.templates.is_empty() {
+        writeln!(out, "  No .json rule packs found.")?;
+        return Ok(());
+    }
+    writeln!(out)?;
+    let mut table = Table::new();
+    table
+        .load_style(UTF8_FULL_CONDENSED.with_rounded_corners())
+        .set_content_arrangement(ContentArrangement::Dynamic)
+        .set_header(vec!["Path", "Name", "Version", "Rules", "Description"]);
+    for t in &report.templates {
+        table.add_row(vec![
+            Cell::new(sanitize_term(&t.path)),
+            Cell::new(
+                non_empty(&t.name)
+                    .map(sanitize_term)
+                    .unwrap_or_else(|| "-".to_string()),
+            ),
+            Cell::new(
+                non_empty(&t.version)
+                    .map(|v| format!("v{}", sanitize_term(fmt_version(v))))
+                    .unwrap_or_else(|| "-".to_string()),
+            ),
+            Cell::new(t.rule_count),
+            Cell::new(
+                non_empty(&t.description)
+                    .map(sanitize_term)
+                    .unwrap_or_else(|| "-".to_string()),
+            ),
+        ]);
+    }
+    writeln!(out, "{table}")?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -906,6 +954,7 @@ mod tests {
                 dimension: DqDimension::Completeness,
                 severity: Severity::High,
                 rationale: Some("why\x1b]0;title\x07\nnow".to_string()),
+                evaluated_rows: None,
                 passed: false,
                 detail: "actual 50.00%".to_string(),
             }],
@@ -963,5 +1012,38 @@ mod tests {
         assert!(!text.contains("\x1b]0;bad"));
         assert!(!text.contains('\x07'));
         assert!(text.contains("VERIFIED"));
+    }
+
+    #[test]
+    fn write_rules_list_sanitizes_and_handles_empty() {
+        use dataslice_core::check::{RulePackSummary, RulesListReport};
+        let empty = RulesListReport {
+            directory: "rules\x07".to_string(),
+            templates: vec![],
+        };
+        let mut buf = Vec::new();
+        write_rules_list(&mut buf, &empty).unwrap();
+        let etext = String::from_utf8(buf).unwrap();
+        assert!(!etext.contains('\x07'));
+        assert!(etext.contains("No .json rule packs found."));
+
+        let populated = RulesListReport {
+            directory: "rules".to_string(),
+            templates: vec![RulePackSummary {
+                path: "rules/a\x1b]0;evil\x07.json".to_string(),
+                name: Some("Pack\x1b[38;5;199m".to_string()),
+                version: Some("v1.0".to_string()),
+                description: Some("d1\nd2".to_string()),
+                rule_count: 4,
+            }],
+        };
+        let mut buf2 = Vec::new();
+        write_rules_list(&mut buf2, &populated).unwrap();
+        let ptext = String::from_utf8(buf2).unwrap();
+        assert!(!ptext.contains("\x1b]0;evil"));
+        assert!(!ptext.contains("\x1b[38;5;199m"));
+        assert!(!ptext.contains('\x07'));
+        assert!(ptext.contains("v1.0"));
+        assert!(!ptext.contains("vv1.0"));
     }
 }

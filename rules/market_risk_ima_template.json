@@ -1,0 +1,87 @@
+{
+  "name": "Market Risk IMA Template Ruleset",
+  "version": "1.0",
+  "description": "Illustrative trading-book & risk-metric DQ rule pack aligned with common BCBS 239 / FRTB-IMA / PRA SS1/23 dimensions. Thresholds are examples only and must be calibrated to your desk structure and governance policy.",
+  "rules": [
+    {
+      "column": "trade_id",
+      "max_null_pct": 0.0,
+      "dimension": "completeness",
+      "severity": "critical",
+      "rationale": "Every trading-book position must carry a non-null identifier."
+    },
+    {
+      "column": "trade_id",
+      "unique": true,
+      "dimension": "uniqueness",
+      "severity": "critical",
+      "rationale": "Position identifiers must be unique within a daily valuation snapshot."
+    },
+    {
+      "column": "desk_id",
+      "max_null_pct": 0.0,
+      "no_whitespace": true,
+      "dimension": "validity",
+      "severity": "critical",
+      "rationale": "Every position must map cleanly to an approved regulatory trading desk."
+    },
+    {
+      "column": "as_of_date",
+      "max_null_pct": 0.0,
+      "max_age_days": 3,
+      "dimension": "timeliness",
+      "severity": "critical",
+      "rationale": "Daily risk and P&L snapshots must be fresh relative to the reporting date."
+    },
+    {
+      "column": "asset_class",
+      "allowed_values": ["IR", "FX", "EQ", "CREDIT", "CMDTY"],
+      "no_whitespace": true,
+      "dimension": "validity",
+      "severity": "high",
+      "rationale": "Risk-factor asset class codes must belong to the approved taxonomy."
+    },
+    {
+      "column": "currency",
+      "pattern": "^[A-Z]{3}$",
+      "no_whitespace": true,
+      "dimension": "validity",
+      "severity": "high",
+      "rationale": "Valuation currency must be a 3-letter uppercase ISO 4217 code."
+    },
+    {
+      "column": "notional",
+      "min": 0.0,
+      "dimension": "accuracy",
+      "severity": "high",
+      "rationale": "Gross position notional must be finite and non-negative."
+    },
+    {
+      "column": "pnl_1d",
+      "max_null_pct": 0.0,
+      "dimension": "completeness",
+      "severity": "critical",
+      "rationale": "1-day hypothetical/actual P&L must be populated for PLA and backtesting."
+    },
+    {
+      "column": "var_99_1d",
+      "min": 0.0,
+      "lte_column": "es_975_1d",
+      "dimension": "consistency",
+      "severity": "high",
+      "rationale": "Reported positive loss magnitudes typically satisfy 99% VaR <= 97.5% ES (adjust if signed P&L convention is used)."
+    },
+    {
+      "column": "notional",
+      "min": 1000.0,
+      "when": {
+        "column": "asset_class",
+        "in_values": ["IR", "CREDIT"]
+      },
+      "allow_empty_match": true,
+      "dimension": "accuracy",
+      "severity": "medium",
+      "rationale": "Illustrative conditional sub-population check on rates and credit positions."
+    }
+  ]
+}

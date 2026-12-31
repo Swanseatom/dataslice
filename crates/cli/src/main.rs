@@ -240,6 +240,21 @@ enum RulesCommand {
         #[arg(long)]
         out: PathBuf,
     },
+
+    /// List available JSON rule-pack templates in a directory
+    List {
+        /// Directory containing JSON rule packs (defaults to ./rules or <exe_dir>/rules)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+
+        /// Output format (table, json, md, or html)
+        #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+        format: OutputFormat,
+
+        /// Shorthand for --format json
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -752,6 +767,34 @@ fn main() -> Result<()> {
                 );
                 write_stdout_ignore_broken_pipe(summary.as_bytes())?;
             }
+            RulesCommand::List { dir, format, json } => {
+                let target_dir = match dir {
+                    Some(d) => d,
+                    None => {
+                        let cwd_rules = PathBuf::from("rules");
+                        if cwd_rules.is_dir() {
+                            cwd_rules
+                        } else if let Some(exe_rules) = std::env::current_exe()
+                            .ok()
+                            .and_then(|p| p.parent().map(|d| d.join("rules")))
+                            .filter(|d| d.is_dir())
+                        {
+                            exe_rules
+                        } else {
+                            cwd_rules
+                        }
+                    }
+                };
+                let report = dataslice_core::check::list_rule_packs(&target_dir)?;
+                emit_report(
+                    format.resolve(json),
+                    &report,
+                    None,
+                    markdown::rules_list_md,
+                    html::rules_list_html,
+                    render::print_rules_list,
+                )?;
+            }
         },
         Commands::Evidence {
             file,
@@ -949,6 +992,7 @@ mod tests {
                     dimension: DqDimension::Uniqueness,
                     severity: Severity::Critical,
                     rationale: None,
+                    evaluated_rows: None,
                     passed: true,
                     detail: "ok".to_string(),
                 },
@@ -958,6 +1002,7 @@ mod tests {
                     dimension: DqDimension::Completeness,
                     severity: Severity::Medium,
                     rationale: None,
+                    evaluated_rows: None,
                     passed: false,
                     detail: "10%".to_string(),
                 },
@@ -1110,6 +1155,10 @@ mod tests {
     #[test]
     fn parses_rules_subcommands() {
         assert!(Cli::try_parse_from(["dataslice", "rules", "validate", "rules.json"]).is_ok());
+        assert!(Cli::try_parse_from(["dataslice", "rules", "list"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["dataslice", "rules", "list", "--dir", "rules", "--json"]).is_ok()
+        );
         assert!(Cli::try_parse_from([
             "dataslice",
             "rules",

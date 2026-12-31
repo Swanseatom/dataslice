@@ -104,7 +104,7 @@ fn to_hex_lower(bytes: &[u8]) -> String {
 
 /// Open `path` without blocking on FIFOs/devices (`O_NONBLOCK` on Unix), verify on the
 /// opened descriptor (`fstat`) that it is a regular file, and clear `O_NONBLOCK`.
-fn open_regular_file(path: &Path) -> io::Result<(File, fs::Metadata)> {
+pub(crate) fn open_regular_file(path: &Path) -> io::Result<(File, fs::Metadata)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

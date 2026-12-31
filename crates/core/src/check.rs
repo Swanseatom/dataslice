@@ -1,12 +1,11 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arrow::array::{
-    Array, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, UInt16Array,
-    UInt32Array, UInt64Array, UInt8Array,
+    Array, BooleanArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array,
+    UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow::util::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::DataType;
@@ -14,7 +13,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::arrow_ext::{
-    extract_day, extract_epoch_nanos, format_epoch_days, is_numeric, is_temporal, SECS_PER_DAY,
+    extract_day, extract_epoch_nanos, format_epoch_days, is_numeric, is_temporal, parse_iso_date,
+    SECS_PER_DAY,
 };
 use crate::io::open_batches_projected;
 use crate::{Error, Result};
@@ -68,6 +68,111 @@ impl Severity {
     }
 }
 
+/// Typed scalar literal used in [`RowPredicate`] (`when` filter conditions).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum PredicateValue {
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    Str(String),
+}
+
+impl PredicateValue {
+    fn is_finite_number_or_non_float(&self) -> bool {
+        match self {
+            PredicateValue::Float(v) => v.is_finite(),
+            _ => true,
+        }
+    }
+
+    fn fmt_display(&self) -> String {
+        match self {
+            PredicateValue::Bool(b) => b.to_string(),
+            PredicateValue::Int(i) => i.to_string(),
+            PredicateValue::UInt(u) => u.to_string(),
+            PredicateValue::Float(f) => f.to_string(),
+            PredicateValue::Str(s) => format!("{s:?}"),
+        }
+    }
+}
+
+/// Declarative row-level filter condition (`when`) restricting which rows a [`ColumnRule`] evaluates.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RowPredicate {
+    pub column: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eq: Option<PredicateValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ne: Option<PredicateValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_values: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_null: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gt: Option<PredicateValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gte: Option<PredicateValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lt: Option<PredicateValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lte: Option<PredicateValue>,
+}
+
+impl RowPredicate {
+    fn has_value_ops(&self) -> bool {
+        self.eq.is_some()
+            || self.ne.is_some()
+            || self.in_values.is_some()
+            || self.gt.is_some()
+            || self.gte.is_some()
+            || self.lt.is_some()
+            || self.lte.is_some()
+    }
+
+    fn summary_label(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(b) = self.is_null {
+            parts.push(if b {
+                format!("{} is null", self.column)
+            } else {
+                format!("{} is not null", self.column)
+            });
+        }
+        if let Some(ref v) = self.eq {
+            parts.push(format!("{} == {}", self.column, v.fmt_display()));
+        }
+        if let Some(ref v) = self.ne {
+            parts.push(format!("{} != {}", self.column, v.fmt_display()));
+        }
+        if let Some(ref vals) = self.in_values {
+            let joined = vals
+                .iter()
+                .take(4)
+                .map(|s| format!("{s:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ellipsis = if vals.len() > 4 { ", …" } else { "" };
+            parts.push(format!("{} in [{joined}{ellipsis}]", self.column));
+        }
+        if let Some(ref v) = self.gt {
+            parts.push(format!("{} > {}", self.column, v.fmt_display()));
+        }
+        if let Some(ref v) = self.gte {
+            parts.push(format!("{} >= {}", self.column, v.fmt_display()));
+        }
+        if let Some(ref v) = self.lt {
+            parts.push(format!("{} < {}", self.column, v.fmt_display()));
+        }
+        if let Some(ref v) = self.lte {
+            parts.push(format!("{} <= {}", self.column, v.fmt_display()));
+        }
+        format!("when {}", parts.join(" && "))
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ColumnRule {
@@ -92,6 +197,10 @@ pub struct ColumnRule {
     pub gte_column: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_age_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<RowPredicate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_empty_match: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimension: Option<DqDimension>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,6 +260,8 @@ pub struct RuleResult {
     pub severity: Severity,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rationale: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evaluated_rows: Option<usize>,
     pub passed: bool,
     pub detail: String,
 }
@@ -278,12 +389,289 @@ pub fn validate_rules(ruleset: &RuleSet) -> Result<()> {
                 )));
             }
         }
+        if rule.allow_empty_match.is_some() && rule.when.is_none() {
+            return Err(Error::InvalidRule(format!(
+                "column '{}' allow_empty_match requires a 'when' predicate",
+                rule.column
+            )));
+        }
+        if let Some(ref pred) = rule.when {
+            validate_predicate(&rule.column, pred)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_predicate(rule_col: &str, pred: &RowPredicate) -> Result<()> {
+    if pred.column.trim().is_empty() {
+        return Err(Error::InvalidRule(format!(
+            "column '{rule_col}' when.column must not be empty"
+        )));
+    }
+    let has_any = pred.is_null.is_some() || pred.has_value_ops();
+    if !has_any {
+        return Err(Error::InvalidRule(format!(
+            "column '{rule_col}' when predicate on '{}' must specify at least one condition",
+            pred.column
+        )));
+    }
+    if pred.is_null == Some(true) && pred.has_value_ops() {
+        return Err(Error::InvalidRule(format!(
+            "column '{rule_col}' when predicate on '{}' cannot combine is_null: true with value comparisons",
+            pred.column
+        )));
+    }
+    if pred.eq.is_some() && pred.ne.is_some() && pred.eq == pred.ne {
+        return Err(Error::InvalidRule(format!(
+            "column '{rule_col}' when predicate on '{}' has contradictory eq and ne values",
+            pred.column
+        )));
+    }
+    if pred.in_values.as_ref().is_some_and(Vec::is_empty) {
+        return Err(Error::InvalidRule(format!(
+            "column '{rule_col}' when.in_values on '{}' must not be empty",
+            pred.column
+        )));
+    }
+    let ops = [
+        ("eq", &pred.eq),
+        ("ne", &pred.ne),
+        ("gt", &pred.gt),
+        ("gte", &pred.gte),
+        ("lt", &pred.lt),
+        ("lte", &pred.lte),
+    ];
+    for (op, val) in ops {
+        if let Some(v) = val {
+            if !v.is_finite_number_or_non_float() {
+                return Err(Error::InvalidRule(format!(
+                    "column '{rule_col}' when.{op} on '{}' must be finite",
+                    pred.column
+                )));
+            }
+            if matches!(op, "gt" | "gte" | "lt" | "lte") && matches!(v, PredicateValue::Bool(_)) {
+                return Err(Error::InvalidRule(format!(
+                    "column '{rule_col}' when.{op} on '{}' cannot be boolean",
+                    pred.column
+                )));
+            }
+        }
+    }
+
+    if !pred.has_value_ops() {
+        return Ok(());
+    }
+
+    // Enforce a single consistent literal family and non-contradictory bounds across all value ops.
+    let any_bool = ops
+        .iter()
+        .any(|(_, v)| matches!(v, Some(PredicateValue::Bool(_))));
+    let any_num = ops.iter().any(|(_, v)| {
+        matches!(
+            v,
+            Some(PredicateValue::Int(_) | PredicateValue::UInt(_) | PredicateValue::Float(_))
+        )
+    });
+    let any_str = ops
+        .iter()
+        .any(|(_, v)| matches!(v, Some(PredicateValue::Str(_))));
+    let any_range =
+        pred.gt.is_some() || pred.gte.is_some() || pred.lt.is_some() || pred.lte.is_some();
+
+    if usize::from(any_bool) + usize::from(any_num) + usize::from(any_str) > 1 {
+        return Err(Error::InvalidRule(format!(
+            "column '{rule_col}' when predicate on '{}' mixes incompatible literal types",
+            pred.column
+        )));
+    }
+
+    if any_bool {
+        if pred.in_values.is_some() {
+            return Err(Error::InvalidRule(format!(
+                "column '{rule_col}' when predicate on '{}' cannot combine boolean values with in_values",
+                pred.column
+            )));
+        }
+        return Ok(());
+    }
+
+    if any_num {
+        if pred.in_values.is_some() {
+            return Err(Error::InvalidRule(format!(
+                "column '{rule_col}' when predicate on '{}' cannot combine numeric values with in_values",
+                pred.column
+            )));
+        }
+        let eq = pred.eq.as_ref().and_then(NumBound::from_pred_val);
+        let ne = pred.ne.as_ref().and_then(NumBound::from_pred_val);
+        let gt = pred.gt.as_ref().and_then(NumBound::from_pred_val);
+        let gte = pred.gte.as_ref().and_then(NumBound::from_pred_val);
+        let lt = pred.lt.as_ref().and_then(NumBound::from_pred_val);
+        let lte = pred.lte.as_ref().and_then(NumBound::from_pred_val);
+
+        if let (Some(e), Some(n)) = (eq, ne) {
+            if e.cmp_bound(n) == std::cmp::Ordering::Equal {
+                return Err(Error::InvalidRule(format!(
+                    "column '{rule_col}' when predicate on '{}' has contradictory numeric eq and ne values",
+                    pred.column
+                )));
+            }
+        }
+        let bad_range = gt.zip(lt).is_some_and(|(lo, hi)| lo.cmp_bound(hi).is_ge())
+            || gt.zip(lte).is_some_and(|(lo, hi)| lo.cmp_bound(hi).is_ge())
+            || gte.zip(lt).is_some_and(|(lo, hi)| lo.cmp_bound(hi).is_ge())
+            || gte
+                .zip(lte)
+                .is_some_and(|(lo, hi)| lo.cmp_bound(hi).is_gt());
+        if bad_range {
+            return Err(Error::InvalidRule(format!(
+                "column '{rule_col}' when predicate on '{}' has impossible numeric range bounds",
+                pred.column
+            )));
+        }
+        if let Some(e) = eq {
+            let eq_out = gt.is_some_and(|lo| e.cmp_bound(lo).is_le())
+                || gte.is_some_and(|lo| e.cmp_bound(lo).is_lt())
+                || lt.is_some_and(|hi| e.cmp_bound(hi).is_ge())
+                || lte.is_some_and(|hi| e.cmp_bound(hi).is_gt());
+            if eq_out {
+                return Err(Error::InvalidRule(format!(
+                    "column '{rule_col}' when predicate on '{}' has eq value outside range bounds",
+                    pred.column
+                )));
+            }
+        }
+        return Ok(());
+    }
+
+    // Remaining ops use String literals (and/or in_values).
+    // If any range operator (gt/gte/lt/lte) is used, literals MUST be valid YYYY-MM-DD dates.
+    if any_range {
+        let parse_req = |opt: &Option<PredicateValue>, op_name: &str| -> Result<Option<i32>> {
+            match opt {
+                None => Ok(None),
+                Some(PredicateValue::Str(s)) => parse_iso_date(s).map(Some).ok_or_else(|| {
+                    Error::InvalidRule(format!(
+                        "column '{rule_col}' when.{op_name} value {s:?} on '{}' must be a valid YYYY-MM-DD date",
+                        pred.column
+                    ))
+                }),
+                _ => unreachable!(),
+            }
+        };
+        let eq = parse_req(&pred.eq, "eq")?;
+        let ne = parse_req(&pred.ne, "ne")?;
+        let gt = parse_req(&pred.gt, "gt")?;
+        let gte = parse_req(&pred.gte, "gte")?;
+        let lt = parse_req(&pred.lt, "lt")?;
+        let lte = parse_req(&pred.lte, "lte")?;
+        let in_days = match &pred.in_values {
+            None => None,
+            Some(vals) => {
+                let mut set = HashSet::with_capacity(vals.len());
+                for s in vals {
+                    let d = parse_iso_date(s).ok_or_else(|| {
+                        Error::InvalidRule(format!(
+                            "column '{rule_col}' when.in_values entry {s:?} on '{}' must be a valid YYYY-MM-DD date",
+                            pred.column
+                        ))
+                    })?;
+                    set.insert(d);
+                }
+                Some(set)
+            }
+        };
+        if let (Some(e), Some(n)) = (eq, ne) {
+            if e == n {
+                return Err(Error::InvalidRule(format!(
+                    "column '{rule_col}' when predicate on '{}' has contradictory eq and ne dates",
+                    pred.column
+                )));
+            }
+        }
+        if let (Some(e), Some(ref set)) = (eq, &in_days) {
+            if !set.contains(&e) {
+                return Err(Error::InvalidRule(format!(
+                    "column '{rule_col}' when predicate on '{}' has eq date absent from in_values",
+                    pred.column
+                )));
+            }
+        }
+        let bad_range = gt.zip(lt).is_some_and(|(lo, hi)| lo >= hi)
+            || gt.zip(lte).is_some_and(|(lo, hi)| lo >= hi)
+            || gte.zip(lt).is_some_and(|(lo, hi)| lo >= hi)
+            || gte.zip(lte).is_some_and(|(lo, hi)| lo > hi);
+        if bad_range {
+            return Err(Error::InvalidRule(format!(
+                "column '{rule_col}' when predicate on '{}' has impossible temporal range bounds",
+                pred.column
+            )));
+        }
+        if let Some(e) = eq {
+            let eq_out = gt.is_some_and(|lo| e <= lo)
+                || gte.is_some_and(|lo| e < lo)
+                || lt.is_some_and(|hi| e >= hi)
+                || lte.is_some_and(|hi| e > hi);
+            if eq_out {
+                return Err(Error::InvalidRule(format!(
+                    "column '{rule_col}' when predicate on '{}' has eq date outside range bounds",
+                    pred.column
+                )));
+            }
+        }
+        if let Some(ref set) = in_days {
+            let any_survives = set.iter().any(|&d| {
+                ne.is_none_or(|n| d != n)
+                    && gt.is_none_or(|lo| d > lo)
+                    && gte.is_none_or(|lo| d >= lo)
+                    && lt.is_none_or(|hi| d < hi)
+                    && lte.is_none_or(|hi| d <= hi)
+            });
+            if !any_survives {
+                return Err(Error::InvalidRule(format!(
+                    "column '{rule_col}' when predicate on '{}' leaves no matching dates in in_values",
+                    pred.column
+                )));
+            }
+        }
+        return Ok(());
+    }
+
+    // String / Temporal without range ops: ensure eq / ne are consistent with in_values.
+    if let (Some(PredicateValue::Str(ref eq_s)), Some(ref vals)) = (&pred.eq, &pred.in_values) {
+        if !vals.iter().any(|v| v == eq_s) {
+            return Err(Error::InvalidRule(format!(
+                "column '{rule_col}' when predicate on '{}' has eq value {eq_s:?} absent from in_values",
+                pred.column
+            )));
+        }
+    }
+    if let (Some(PredicateValue::Str(ref ne_s)), Some(ref vals)) = (&pred.ne, &pred.in_values) {
+        if vals.iter().all(|v| v == ne_s) {
+            return Err(Error::InvalidRule(format!(
+                "column '{rule_col}' when predicate on '{}' excludes every entry in in_values",
+                pred.column
+            )));
+        }
     }
     Ok(())
 }
 
 pub fn load_rules(path: &Path) -> Result<RuleSet> {
-    let file = File::open(path)?;
+    const MAX_RULES_BYTES: u64 = 64 * 1_024 * 1_024;
+    let (file, meta) = crate::provenance::open_regular_file(path).map_err(|e| {
+        Error::Io(std::io::Error::new(
+            e.kind(),
+            format!("rules '{}': {e}", path.display()),
+        ))
+    })?;
+    if meta.len() > MAX_RULES_BYTES {
+        return Err(Error::InvalidRule(format!(
+            "rules '{}' ({} bytes) exceeds 64 MiB limit",
+            path.display(),
+            meta.len()
+        )));
+    }
     let reader = BufReader::new(file);
     let rules: RuleSet = serde_json::from_reader(reader)?;
     validate_rules(&rules)?;
@@ -343,10 +731,24 @@ struct ColCmpState {
     incompatible: bool,
 }
 
+fn is_string_or_str_dict(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    ) || matches!(
+        dt,
+        DataType::Dictionary(_, v)
+            if matches!(v.as_ref(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+    )
+}
+
+#[derive(Clone, Copy)]
 enum ExactNum {
     Int(i128),
     Float(f64),
-    NonFinite,
+    PosInf,
+    NegInf,
+    NaN,
 }
 
 fn extract_exact_num(array: &dyn Array, row: usize) -> Option<ExactNum> {
@@ -380,18 +782,30 @@ fn extract_exact_num(array: &dyn Array, row: usize) -> Option<ExactNum> {
         }
         DataType::Float32 => {
             let v = array.as_any().downcast_ref::<Float32Array>()?.value(row) as f64;
-            if v.is_finite() {
-                ExactNum::Float(v)
+            if v.is_nan() {
+                ExactNum::NaN
+            } else if v.is_infinite() {
+                if v.is_sign_positive() {
+                    ExactNum::PosInf
+                } else {
+                    ExactNum::NegInf
+                }
             } else {
-                ExactNum::NonFinite
+                ExactNum::Float(v)
             }
         }
         DataType::Float64 => {
             let v = array.as_any().downcast_ref::<Float64Array>()?.value(row);
-            if v.is_finite() {
-                ExactNum::Float(v)
+            if v.is_nan() {
+                ExactNum::NaN
+            } else if v.is_infinite() {
+                if v.is_sign_positive() {
+                    ExactNum::PosInf
+                } else {
+                    ExactNum::NegInf
+                }
             } else {
-                ExactNum::NonFinite
+                ExactNum::Float(v)
             }
         }
         _ => return None,
@@ -419,6 +833,7 @@ fn eval_cross_col(
     left: &dyn Array,
     right: &dyn Array,
     n: usize,
+    mask: Option<&[bool]>,
     cmp: fn(std::cmp::Ordering) -> bool,
     st: &mut ColCmpState,
 ) {
@@ -430,8 +845,15 @@ fn eval_cross_col(
         st.incompatible = true;
         return;
     }
+    let left_nulls = left.logical_nulls();
+    let right_nulls = right.logical_nulls();
     for row in 0..n {
-        if left.is_null(row) || right.is_null(row) {
+        if mask.is_some_and(|m| !m[row]) {
+            continue;
+        }
+        if left_nulls.as_ref().is_some_and(|nb| nb.is_null(row))
+            || right_nulls.as_ref().is_some_and(|nb| nb.is_null(row))
+        {
             continue;
         }
         if left_is_num {
@@ -469,6 +891,379 @@ fn eval_cross_col(
     }
 }
 
+#[derive(Clone, Copy)]
+enum NumBound {
+    Int(i128),
+    Float(f64),
+}
+
+impl NumBound {
+    fn from_pred_val(v: &PredicateValue) -> Option<Self> {
+        match v {
+            PredicateValue::Int(i) => Some(NumBound::Int(*i as i128)),
+            PredicateValue::UInt(u) => Some(NumBound::Int(*u as i128)),
+            PredicateValue::Float(f) if f.is_finite() => Some(NumBound::Float(*f)),
+            _ => None,
+        }
+    }
+
+    fn cmp_bound(self, other: Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (NumBound::Int(a), NumBound::Int(b)) => a.cmp(&b),
+            (NumBound::Float(a), NumBound::Float(b)) => {
+                a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
+            }
+            (NumBound::Int(i), NumBound::Float(f)) => cmp_int_float(i, f),
+            (NumBound::Float(f), NumBound::Int(i)) => cmp_int_float(i, f).reverse(),
+        }
+    }
+
+    /// Compare `actual` row value against `self` bound (`actual.cmp(&bound)`).
+    fn cmp_exact(&self, actual: ExactNum) -> Option<std::cmp::Ordering> {
+        match (actual, *self) {
+            (ExactNum::NaN, _) => None,
+            (ExactNum::PosInf, _) => Some(std::cmp::Ordering::Greater),
+            (ExactNum::NegInf, _) => Some(std::cmp::Ordering::Less),
+            (ExactNum::Int(a), NumBound::Int(b)) => Some(a.cmp(&b)),
+            (ExactNum::Float(a), NumBound::Float(b)) => a.partial_cmp(&b),
+            (ExactNum::Int(i), NumBound::Float(f)) => Some(cmp_int_float(i, f)),
+            (ExactNum::Float(f), NumBound::Int(i)) => Some(cmp_int_float(i, f).reverse()),
+        }
+    }
+}
+
+enum CompiledWhenKind {
+    NullOnly(bool),
+    Numeric {
+        eq: Option<NumBound>,
+        ne: Option<NumBound>,
+        gt: Option<NumBound>,
+        gte: Option<NumBound>,
+        lt: Option<NumBound>,
+        lte: Option<NumBound>,
+    },
+    Temporal {
+        eq: Option<i32>,
+        ne: Option<i32>,
+        in_days: Option<HashSet<i32>>,
+        gt: Option<i32>,
+        gte: Option<i32>,
+        lt: Option<i32>,
+        lte: Option<i32>,
+    },
+    Boolean {
+        eq: Option<bool>,
+        ne: Option<bool>,
+    },
+    Str {
+        eq: Option<String>,
+        ne: Option<String>,
+        in_set: Option<HashSet<String>>,
+    },
+}
+
+enum CompiledWhen {
+    Ready {
+        col_idx: usize,
+        kind: CompiledWhenKind,
+    },
+    Incompatible(String),
+}
+
+fn compile_when(pred: &RowPredicate, col_idx: usize, dt: &DataType) -> CompiledWhen {
+    if !pred.has_value_ops() {
+        return CompiledWhen::Ready {
+            col_idx,
+            kind: CompiledWhenKind::NullOnly(pred.is_null.unwrap_or(false)),
+        };
+    }
+
+    if is_numeric(dt) {
+        if pred.in_values.is_some() {
+            return CompiledWhen::Incompatible(format!(
+                "when.in_values is not supported on numeric column '{}' ({dt})",
+                pred.column
+            ));
+        }
+        let conv = |opt: &Option<PredicateValue>,
+                    name: &str|
+         -> std::result::Result<Option<NumBound>, String> {
+            match opt {
+                None => Ok(None),
+                Some(v) => NumBound::from_pred_val(v).map(Some).ok_or_else(|| {
+                    format!(
+                        "when.{name} value {} is incompatible with numeric column '{}' ({dt})",
+                        v.fmt_display(),
+                        pred.column
+                    )
+                }),
+            }
+        };
+        let res = (|| {
+            Ok(CompiledWhenKind::Numeric {
+                eq: conv(&pred.eq, "eq")?,
+                ne: conv(&pred.ne, "ne")?,
+                gt: conv(&pred.gt, "gt")?,
+                gte: conv(&pred.gte, "gte")?,
+                lt: conv(&pred.lt, "lt")?,
+                lte: conv(&pred.lte, "lte")?,
+            })
+        })();
+        return match res {
+            Ok(kind) => CompiledWhen::Ready { col_idx, kind },
+            Err(msg) => CompiledWhen::Incompatible(msg),
+        };
+    }
+
+    if is_temporal(dt) {
+        let conv_day = |opt: &Option<PredicateValue>,
+                        name: &str|
+         -> std::result::Result<Option<i32>, String> {
+            match opt {
+                None => Ok(None),
+                Some(PredicateValue::Str(s)) => parse_iso_date(s).map(Some).ok_or_else(|| {
+                    format!(
+                        "when.{name} value {s:?} is not a valid YYYY-MM-DD date for temporal column '{}'",
+                        pred.column
+                    )
+                }),
+                Some(v) => Err(format!(
+                    "when.{name} value {} is incompatible with temporal column '{}' ({dt}); expected YYYY-MM-DD string",
+                    v.fmt_display(),
+                    pred.column
+                )),
+            }
+        };
+        let in_days = match &pred.in_values {
+            None => Ok(None),
+            Some(vals) => {
+                let mut set = HashSet::with_capacity(vals.len());
+                let mut bad = None;
+                for s in vals {
+                    match parse_iso_date(s) {
+                        Some(d) => {
+                            set.insert(d);
+                        }
+                        None => {
+                            bad = Some(format!(
+                                "when.in_values entry {s:?} is not a valid YYYY-MM-DD date for temporal column '{}'",
+                                pred.column
+                            ));
+                            break;
+                        }
+                    }
+                }
+                match bad {
+                    Some(e) => Err(e),
+                    None => Ok(Some(set)),
+                }
+            }
+        };
+        let res = (|| {
+            Ok(CompiledWhenKind::Temporal {
+                eq: conv_day(&pred.eq, "eq")?,
+                ne: conv_day(&pred.ne, "ne")?,
+                in_days: in_days?,
+                gt: conv_day(&pred.gt, "gt")?,
+                gte: conv_day(&pred.gte, "gte")?,
+                lt: conv_day(&pred.lt, "lt")?,
+                lte: conv_day(&pred.lte, "lte")?,
+            })
+        })();
+        return match res {
+            Ok(kind) => CompiledWhen::Ready { col_idx, kind },
+            Err(msg) => CompiledWhen::Incompatible(msg),
+        };
+    }
+
+    if *dt == DataType::Boolean {
+        if pred.in_values.is_some()
+            || pred.gt.is_some()
+            || pred.gte.is_some()
+            || pred.lt.is_some()
+            || pred.lte.is_some()
+        {
+            return CompiledWhen::Incompatible(format!(
+                "boolean column '{}' only supports eq, ne, or is_null in 'when'",
+                pred.column
+            ));
+        }
+        let conv_bool = |opt: &Option<PredicateValue>,
+                         name: &str|
+         -> std::result::Result<Option<bool>, String> {
+            match opt {
+                None => Ok(None),
+                Some(PredicateValue::Bool(b)) => Ok(Some(*b)),
+                Some(v) => Err(format!(
+                    "when.{name} value {} is incompatible with boolean column '{}'",
+                    v.fmt_display(),
+                    pred.column
+                )),
+            }
+        };
+        let res = (|| {
+            Ok(CompiledWhenKind::Boolean {
+                eq: conv_bool(&pred.eq, "eq")?,
+                ne: conv_bool(&pred.ne, "ne")?,
+            })
+        })();
+        return match res {
+            Ok(kind) => CompiledWhen::Ready { col_idx, kind },
+            Err(msg) => CompiledWhen::Incompatible(msg),
+        };
+    }
+
+    if is_string_or_str_dict(dt) {
+        if pred.gt.is_some() || pred.gte.is_some() || pred.lt.is_some() || pred.lte.is_some() {
+            return CompiledWhen::Incompatible(format!(
+                "range operators (gt/gte/lt/lte) are not supported on string column '{}' ({dt})",
+                pred.column
+            ));
+        }
+        let conv_str = |opt: &Option<PredicateValue>,
+                        name: &str|
+         -> std::result::Result<Option<String>, String> {
+            match opt {
+                None => Ok(None),
+                Some(PredicateValue::Str(s)) => Ok(Some(s.clone())),
+                Some(v) => Err(format!(
+                    "when.{name} value {} is incompatible with string column '{}' ({dt})",
+                    v.fmt_display(),
+                    pred.column
+                )),
+            }
+        };
+        let res = (|| {
+            Ok(CompiledWhenKind::Str {
+                eq: conv_str(&pred.eq, "eq")?,
+                ne: conv_str(&pred.ne, "ne")?,
+                in_set: pred
+                    .in_values
+                    .as_ref()
+                    .map(|vals| vals.iter().cloned().collect()),
+            })
+        })();
+        return match res {
+            Ok(kind) => CompiledWhen::Ready { col_idx, kind },
+            Err(msg) => CompiledWhen::Incompatible(msg),
+        };
+    }
+
+    CompiledWhen::Incompatible(format!(
+        "unsupported column type ({dt}) for 'when' predicate on '{}'",
+        pred.column
+    ))
+}
+
+fn eval_when_batch(
+    kind: &CompiledWhenKind,
+    array: &dyn Array,
+    n: usize,
+    fmt_opts: &FormatOptions<'_>,
+    mask_out: &mut Vec<bool>,
+) -> std::result::Result<usize, String> {
+    mask_out.clear();
+    mask_out.resize(n, false);
+    let mut matched = 0usize;
+
+    let logical_nulls = array.logical_nulls();
+    let is_row_null = |r: usize| logical_nulls.as_ref().is_some_and(|nb| nb.is_null(r));
+
+    match kind {
+        CompiledWhenKind::NullOnly(want_null) => {
+            for (row, slot) in mask_out.iter_mut().enumerate().take(n) {
+                let ok = is_row_null(row) == *want_null;
+                *slot = ok;
+                matched += usize::from(ok);
+            }
+        }
+        CompiledWhenKind::Numeric {
+            eq,
+            ne,
+            gt,
+            gte,
+            lt,
+            lte,
+        } => {
+            for (row, slot) in mask_out.iter_mut().enumerate().take(n) {
+                if is_row_null(row) {
+                    continue;
+                }
+                let Some(val) = extract_exact_num(array, row) else {
+                    continue;
+                };
+                if matches!(val, ExactNum::NaN) {
+                    continue;
+                }
+                let ok = eq.is_none_or(|b| b.cmp_exact(val) == Some(std::cmp::Ordering::Equal))
+                    && ne.is_none_or(|b| b.cmp_exact(val) != Some(std::cmp::Ordering::Equal))
+                    && gt.is_none_or(|b| b.cmp_exact(val) == Some(std::cmp::Ordering::Greater))
+                    && gte.is_none_or(|b| b.cmp_exact(val).is_some_and(|o| o.is_ge()))
+                    && lt.is_none_or(|b| b.cmp_exact(val) == Some(std::cmp::Ordering::Less))
+                    && lte.is_none_or(|b| b.cmp_exact(val).is_some_and(|o| o.is_le()));
+                *slot = ok;
+                matched += usize::from(ok);
+            }
+        }
+        CompiledWhenKind::Temporal {
+            eq,
+            ne,
+            in_days,
+            gt,
+            gte,
+            lt,
+            lte,
+        } => {
+            for (row, slot) in mask_out.iter_mut().enumerate().take(n) {
+                if is_row_null(row) {
+                    continue;
+                }
+                let Some(day) = extract_day(array, row) else {
+                    continue;
+                };
+                let ok = eq.is_none_or(|d| day == d)
+                    && ne.is_none_or(|d| day != d)
+                    && in_days.as_ref().is_none_or(|set| set.contains(&day))
+                    && gt.is_none_or(|d| day > d)
+                    && gte.is_none_or(|d| day >= d)
+                    && lt.is_none_or(|d| day < d)
+                    && lte.is_none_or(|d| day <= d);
+                *slot = ok;
+                matched += usize::from(ok);
+            }
+        }
+        CompiledWhenKind::Boolean { eq, ne } => {
+            let Some(ba) = array.as_any().downcast_ref::<BooleanArray>() else {
+                return Err("failed to downcast BooleanArray".to_string());
+            };
+            for (row, slot) in mask_out.iter_mut().enumerate().take(n) {
+                if is_row_null(row) {
+                    continue;
+                }
+                let v = ba.value(row);
+                let ok = eq.is_none_or(|b| v == b) && ne.is_none_or(|b| v != b);
+                *slot = ok;
+                matched += usize::from(ok);
+            }
+        }
+        CompiledWhenKind::Str { eq, ne, in_set } => {
+            let formatter = ArrayFormatter::try_new(array, fmt_opts).map_err(|e| e.to_string())?;
+            for (row, slot) in mask_out.iter_mut().enumerate().take(n) {
+                if is_row_null(row) {
+                    continue;
+                }
+                let s = formatter.value(row).to_string();
+                let ok = eq.as_deref().is_none_or(|v| s == v)
+                    && ne.as_deref().is_none_or(|v| s != v)
+                    && in_set.as_ref().is_none_or(|set| set.contains(s.as_str()));
+                *slot = ok;
+                matched += usize::from(ok);
+            }
+        }
+    }
+    Ok(matched)
+}
+
 struct ColState {
     dtype: DataType,
     is_numeric: bool,
@@ -491,6 +1286,9 @@ struct ColState {
     format_error: Option<String>,
     lte_state: Option<ColCmpState>,
     gte_state: Option<ColCmpState>,
+    when_compiled: Option<CompiledWhen>,
+    when_error: Option<String>,
+    matched_rows: usize,
 }
 
 fn non_empty_trimmed(opt: &Option<String>) -> Option<String> {
@@ -520,10 +1318,14 @@ pub fn check_file_with_options(
         if let Some(ref other) = r.gte_column {
             col_names.push(other.as_str());
         }
+        if let Some(ref pred) = r.when {
+            col_names.push(pred.column.as_str());
+        }
     }
     let stream = open_batches_projected(path, &col_names)?;
     let schema = stream.schema.clone();
 
+    let fmt_opts = FormatOptions::default();
     let mut rule_col_idx = Vec::with_capacity(ruleset.rules.len());
     let mut states = Vec::with_capacity(ruleset.rules.len());
     for rule in &ruleset.rules {
@@ -567,6 +1369,33 @@ pub fn check_file_with_options(
             }
             None => None,
         };
+        let (when_compiled, when_error) = match rule.when {
+            Some(ref pred) => {
+                let widx = schema
+                    .index_of(&pred.column)
+                    .map_err(|_| Error::ColumnNotFound(pred.column.clone()))?;
+                let wdt = schema.field(widx).data_type().clone();
+                match compile_when(pred, widx, &wdt) {
+                    CompiledWhen::Incompatible(msg) => {
+                        (None, Some(format!("incompatible 'when' predicate: {msg}")))
+                    }
+                    ready => (Some(ready), None),
+                }
+            }
+            None => (None, None),
+        };
+        let need_fmt = rule.allowed_values.is_some()
+            || rule.unique == Some(true)
+            || rule.no_whitespace == Some(true)
+            || rule.pattern.is_some();
+        let format_error = if need_fmt {
+            let empty_arr = arrow::array::new_empty_array(&dt);
+            ArrayFormatter::try_new(empty_arr.as_ref(), &fmt_opts)
+                .err()
+                .map(|e| e.to_string())
+        } else {
+            None
+        };
         states.push(ColState {
             is_numeric: is_numeric(&dt),
             is_temporal: is_temporal(&dt),
@@ -586,9 +1415,12 @@ pub fn check_file_with_options(
             pat_count: 0,
             seen: HashSet::new(),
             dup_count: 0,
-            format_error: None,
+            format_error,
             lte_state,
             gte_state,
+            when_compiled,
+            when_error,
+            matched_rows: 0,
         });
         rule_col_idx.push(idx);
     }
@@ -616,7 +1448,7 @@ pub fn check_file_with_options(
         compiled_regexes.push(compiled);
     }
 
-    let fmt_opts = FormatOptions::default();
+    let mut mask_buf: Vec<bool> = Vec::new();
     let mut total_rows = 0usize;
     for batch_res in stream {
         let batch = batch_res?;
@@ -626,11 +1458,49 @@ pub fn check_file_with_options(
         for (ri, rule) in ruleset.rules.iter().enumerate() {
             let col = batch.column(rule_col_idx[ri]);
             let st = &mut states[ri];
-            st.nulls += col.null_count();
+
+            if st.when_error.is_some() {
+                continue;
+            }
+            let active_mask: Option<&[bool]> =
+                if let Some(CompiledWhen::Ready { col_idx, ref kind }) = st.when_compiled {
+                    let when_col = batch.column(col_idx);
+                    match eval_when_batch(kind, when_col.as_ref(), n, &fmt_opts, &mut mask_buf) {
+                        Ok(matched) => {
+                            st.matched_rows += matched;
+                            if matched == 0 {
+                                continue;
+                            }
+                            Some(mask_buf.as_slice())
+                        }
+                        Err(e) => {
+                            st.when_error =
+                                Some(format!("failed to evaluate 'when' predicate: {e}"));
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+
+            let col_nulls = col.logical_nulls();
+            let is_col_null = |r: usize| col_nulls.as_ref().is_some_and(|nb| nb.is_null(r));
+            if let Some(m) = active_mask {
+                for (row, &keep) in m.iter().enumerate().take(n) {
+                    if keep && is_col_null(row) {
+                        st.nulls += 1;
+                    }
+                }
+            } else {
+                st.nulls += col.logical_null_count();
+            }
 
             let need_minmax = (rule.min.is_some() || rule.max.is_some()) && st.is_numeric;
             if need_minmax {
                 for row in 0..n {
+                    if active_mask.is_some_and(|m| !m[row]) {
+                        continue;
+                    }
                     match extract_num_sample(col.as_ref(), row) {
                         None => {}
                         Some(NumSample::Finite(v)) => {
@@ -646,6 +1516,9 @@ pub fn check_file_with_options(
 
             if rule.max_age_days.is_some() && st.is_temporal {
                 for row in 0..n {
+                    if active_mask.is_some_and(|m| !m[row]) {
+                        continue;
+                    }
                     if let Some(d) = extract_day(col.as_ref(), row) {
                         st.max_day = Some(st.max_day.map_or(d, |m| m.max(d)));
                     }
@@ -655,14 +1528,28 @@ pub fn check_file_with_options(
             if let Some(ref mut lte_st) = st.lte_state {
                 if !lte_st.incompatible {
                     let right = batch.column(lte_st.target_idx);
-                    eval_cross_col(col.as_ref(), right.as_ref(), n, |o| o.is_le(), lte_st);
+                    eval_cross_col(
+                        col.as_ref(),
+                        right.as_ref(),
+                        n,
+                        active_mask,
+                        |o| o.is_le(),
+                        lte_st,
+                    );
                 }
             }
 
             if let Some(ref mut gte_st) = st.gte_state {
                 if !gte_st.incompatible {
                     let right = batch.column(gte_st.target_idx);
-                    eval_cross_col(col.as_ref(), right.as_ref(), n, |o| o.is_ge(), gte_st);
+                    eval_cross_col(
+                        col.as_ref(),
+                        right.as_ref(),
+                        n,
+                        active_mask,
+                        |o| o.is_ge(),
+                        gte_st,
+                    );
                 }
             }
 
@@ -674,7 +1561,7 @@ pub fn check_file_with_options(
                 match ArrayFormatter::try_new(col.as_ref(), &fmt_opts) {
                     Ok(formatter) => {
                         for row in 0..n {
-                            if col.is_null(row) {
+                            if active_mask.is_some_and(|m| !m[row]) || is_col_null(row) {
                                 continue;
                             }
                             let s = formatter.value(row).to_string();
@@ -718,29 +1605,92 @@ pub fn check_file_with_options(
     for (rule, st) in ruleset.rules.iter().zip(states) {
         let severity = rule.severity.unwrap_or_default();
         let rationale = non_empty_trimmed(&rule.rationale);
+        let when_suffix = rule
+            .when
+            .as_ref()
+            .map(|w| format!(" [{}]", w.summary_label()))
+            .unwrap_or_default();
+        let evaluated_rows = if st.when_error.is_some() {
+            None
+        } else {
+            rule.when.as_ref().map(|_| st.matched_rows)
+        };
+        let denom_rows = if rule.when.is_some() {
+            st.matched_rows
+        } else {
+            total_rows
+        };
+
+        let empty_match_override: Option<(bool, String)> =
+            if st.when_error.is_none() && rule.when.is_some() && st.matched_rows == 0 {
+                if rule.allow_empty_match == Some(true) {
+                    Some((
+                        true,
+                        "0 rows matched 'when' predicate (allowed by allow_empty_match)"
+                            .to_string(),
+                    ))
+                } else {
+                    Some((
+                    false,
+                    "0 rows matched 'when' predicate (set allow_empty_match: true if intentional)"
+                        .to_string(),
+                ))
+                }
+            } else {
+                None
+            };
+
+        let mut push_res = |check_base: String,
+                            default_dim: DqDimension,
+                            schema_err: Option<String>,
+                            normal: (bool, String)| {
+            let (passed, detail) = if let Some(ref err) = st.when_error {
+                (false, err.clone())
+            } else if let Some(err) = schema_err {
+                (false, err)
+            } else if let Some((p, ref d)) = empty_match_override {
+                (p, d.clone())
+            } else if rule.when.is_some() {
+                (
+                    normal.0,
+                    format!("{} [{} matched rows]", normal.1, st.matched_rows),
+                )
+            } else {
+                normal
+            };
+            results.push(RuleResult {
+                column: rule.column.clone(),
+                check: format!("{check_base}{when_suffix}"),
+                dimension: rule.dimension.unwrap_or(default_dim),
+                severity,
+                rationale: rationale.clone(),
+                evaluated_rows,
+                passed,
+                detail,
+            });
+        };
 
         if let Some(max_null_pct) = rule.max_null_pct {
-            let actual = if total_rows > 0 {
-                (st.nulls as f64 / total_rows as f64) * 100.0
+            let actual = if denom_rows > 0 {
+                (st.nulls as f64 / denom_rows as f64) * 100.0
             } else {
                 0.0
             };
-            let passed = actual <= max_null_pct;
-            results.push(RuleResult {
-                column: rule.column.clone(),
-                check: format!("max_null_pct <= {max_null_pct:.1}%"),
-                dimension: rule.dimension.unwrap_or(DqDimension::Completeness),
-                severity,
-                rationale: rationale.clone(),
-                passed,
-                detail: format!("actual {actual:.2}% ({} nulls)", st.nulls),
-            });
+            push_res(
+                format!("max_null_pct <= {max_null_pct:.1}%"),
+                DqDimension::Completeness,
+                None,
+                (
+                    actual <= max_null_pct,
+                    format!("actual {actual:.2}% ({} nulls)", st.nulls),
+                ),
+            );
         }
 
         if let Some(min_bound) = rule.min {
-            let (passed, detail) = if !st.is_numeric {
-                (false, format!("non-numeric column type ({})", st.dtype))
-            } else if st.nan_count > 0 || st.pos_inf_count > 0 || st.neg_inf_count > 0 {
+            let schema_err =
+                (!st.is_numeric).then(|| format!("non-numeric column type ({})", st.dtype));
+            let normal = if st.nan_count > 0 || st.pos_inf_count > 0 || st.neg_inf_count > 0 {
                 (
                     false,
                     format!(
@@ -754,21 +1704,18 @@ pub fn check_file_with_options(
                     None => (true, "all values null".to_string()),
                 }
             };
-            results.push(RuleResult {
-                column: rule.column.clone(),
-                check: format!("min >= {min_bound}"),
-                dimension: rule.dimension.unwrap_or(DqDimension::Validity),
-                severity,
-                rationale: rationale.clone(),
-                passed,
-                detail,
-            });
+            push_res(
+                format!("min >= {min_bound}"),
+                DqDimension::Validity,
+                schema_err,
+                normal,
+            );
         }
 
         if let Some(max_bound) = rule.max {
-            let (passed, detail) = if !st.is_numeric {
-                (false, format!("non-numeric column type ({})", st.dtype))
-            } else if st.nan_count > 0 || st.pos_inf_count > 0 || st.neg_inf_count > 0 {
+            let schema_err =
+                (!st.is_numeric).then(|| format!("non-numeric column type ({})", st.dtype));
+            let normal = if st.nan_count > 0 || st.pos_inf_count > 0 || st.neg_inf_count > 0 {
                 (
                     false,
                     format!(
@@ -782,21 +1729,20 @@ pub fn check_file_with_options(
                     None => (true, "all values null".to_string()),
                 }
             };
-            results.push(RuleResult {
-                column: rule.column.clone(),
-                check: format!("max <= {max_bound}"),
-                dimension: rule.dimension.unwrap_or(DqDimension::Validity),
-                severity,
-                rationale: rationale.clone(),
-                passed,
-                detail,
-            });
+            push_res(
+                format!("max <= {max_bound}"),
+                DqDimension::Validity,
+                schema_err,
+                normal,
+            );
         }
 
         if rule.allowed_values.is_some() {
-            let (passed, detail) = if let Some(ref err) = st.format_error {
-                (false, format!("unsupported column type for check: {err}"))
-            } else if st.bad_value_count == 0 {
+            let schema_err = st
+                .format_error
+                .as_ref()
+                .map(|err| format!("unsupported column type for check: {err}"));
+            let normal = if st.bad_value_count == 0 {
                 (true, "all values allowed".to_string())
             } else {
                 let mut sample: Vec<String> = st.bad_values.into_iter().collect();
@@ -814,40 +1760,38 @@ pub fn check_file_with_options(
                     ),
                 )
             };
-            results.push(RuleResult {
-                column: rule.column.clone(),
-                check: "allowed_values".to_string(),
-                dimension: rule.dimension.unwrap_or(DqDimension::Validity),
-                severity,
-                rationale: rationale.clone(),
-                passed,
-                detail,
-            });
+            push_res(
+                "allowed_values".to_string(),
+                DqDimension::Validity,
+                schema_err,
+                normal,
+            );
         }
 
         if rule.unique == Some(true) {
-            let (passed, detail) = if let Some(ref err) = st.format_error {
-                (false, format!("unsupported column type for check: {err}"))
-            } else if st.dup_count == 0 {
+            let schema_err = st
+                .format_error
+                .as_ref()
+                .map(|err| format!("unsupported column type for check: {err}"));
+            let normal = if st.dup_count == 0 {
                 (true, "all non-null values unique".to_string())
             } else {
                 (false, format!("{} duplicate rows found", st.dup_count))
             };
-            results.push(RuleResult {
-                column: rule.column.clone(),
-                check: "unique".to_string(),
-                dimension: rule.dimension.unwrap_or(DqDimension::Uniqueness),
-                severity,
-                rationale: rationale.clone(),
-                passed,
-                detail,
-            });
+            push_res(
+                "unique".to_string(),
+                DqDimension::Uniqueness,
+                schema_err,
+                normal,
+            );
         }
 
         if rule.no_whitespace == Some(true) {
-            let (passed, detail) = if let Some(ref err) = st.format_error {
-                (false, format!("unsupported column type for check: {err}"))
-            } else if st.ws_count == 0 {
+            let schema_err = st
+                .format_error
+                .as_ref()
+                .map(|err| format!("unsupported column type for check: {err}"));
+            let normal = if st.ws_count == 0 {
                 (true, "no leading/trailing whitespace".to_string())
             } else {
                 let mut sample: Vec<String> = st.ws_values.into_iter().collect();
@@ -865,21 +1809,20 @@ pub fn check_file_with_options(
                     ),
                 )
             };
-            results.push(RuleResult {
-                column: rule.column.clone(),
-                check: "no_whitespace".to_string(),
-                dimension: rule.dimension.unwrap_or(DqDimension::Validity),
-                severity,
-                rationale: rationale.clone(),
-                passed,
-                detail,
-            });
+            push_res(
+                "no_whitespace".to_string(),
+                DqDimension::Validity,
+                schema_err,
+                normal,
+            );
         }
 
         if let Some(ref pat) = rule.pattern {
-            let (passed, detail) = if let Some(ref err) = st.format_error {
-                (false, format!("unsupported column type for check: {err}"))
-            } else if st.pat_count == 0 {
+            let schema_err = st
+                .format_error
+                .as_ref()
+                .map(|err| format!("unsupported column type for check: {err}"));
+            let normal = if st.pat_count == 0 {
                 (true, "all non-null values match pattern".to_string())
             } else {
                 let mut sample: Vec<String> = st.pat_values.into_iter().collect();
@@ -897,27 +1840,22 @@ pub fn check_file_with_options(
                     ),
                 )
             };
-            results.push(RuleResult {
-                column: rule.column.clone(),
-                check: format!("pattern /{pat}/"),
-                dimension: rule.dimension.unwrap_or(DqDimension::Validity),
-                severity,
-                rationale: rationale.clone(),
-                passed,
-                detail,
-            });
+            push_res(
+                format!("pattern /{pat}/"),
+                DqDimension::Validity,
+                schema_err,
+                normal,
+            );
         }
 
         if let (Some(ref other), Some(ref lte_st)) = (&rule.lte_column, &st.lte_state) {
-            let (passed, detail) = if lte_st.incompatible {
-                (
-                    false,
-                    format!(
-                        "incompatible column types for comparison: {} vs {}",
-                        st.dtype, lte_st.target_dtype
-                    ),
+            let schema_err = lte_st.incompatible.then(|| {
+                format!(
+                    "incompatible column types for comparison: {} vs {}",
+                    st.dtype, lte_st.target_dtype
                 )
-            } else if lte_st.violations > 0 && lte_st.non_finite > 0 {
+            });
+            let normal = if lte_st.violations > 0 && lte_st.non_finite > 0 {
                 (
                     false,
                     format!(
@@ -941,27 +1879,22 @@ pub fn check_file_with_options(
                     ),
                 )
             };
-            results.push(RuleResult {
-                column: rule.column.clone(),
-                check: format!("lte_column {other}"),
-                dimension: rule.dimension.unwrap_or(DqDimension::Consistency),
-                severity,
-                rationale: rationale.clone(),
-                passed,
-                detail,
-            });
+            push_res(
+                format!("lte_column {other}"),
+                DqDimension::Consistency,
+                schema_err,
+                normal,
+            );
         }
 
         if let (Some(ref other), Some(ref gte_st)) = (&rule.gte_column, &st.gte_state) {
-            let (passed, detail) = if gte_st.incompatible {
-                (
-                    false,
-                    format!(
-                        "incompatible column types for comparison: {} vs {}",
-                        st.dtype, gte_st.target_dtype
-                    ),
+            let schema_err = gte_st.incompatible.then(|| {
+                format!(
+                    "incompatible column types for comparison: {} vs {}",
+                    st.dtype, gte_st.target_dtype
                 )
-            } else if gte_st.violations > 0 && gte_st.non_finite > 0 {
+            });
+            let normal = if gte_st.violations > 0 && gte_st.non_finite > 0 {
                 (
                     false,
                     format!(
@@ -985,57 +1918,49 @@ pub fn check_file_with_options(
                     ),
                 )
             };
-            results.push(RuleResult {
-                column: rule.column.clone(),
-                check: format!("gte_column {other}"),
-                dimension: rule.dimension.unwrap_or(DqDimension::Consistency),
-                severity,
-                rationale: rationale.clone(),
-                passed,
-                detail,
-            });
+            push_res(
+                format!("gte_column {other}"),
+                DqDimension::Consistency,
+                schema_err,
+                normal,
+            );
         }
 
         if let Some(max_age) = rule.max_age_days {
-            let (passed, detail) = if !st.is_temporal {
-                (false, format!("non-temporal column type ({})", st.dtype))
-            } else {
-                match st.max_day {
-                    Some(max_day) => {
-                        let age = as_of_day as i64 - max_day as i64;
-                        if age < 0 {
-                            (
-                                false,
-                                format!(
-                                    "latest {} is {} day(s) after {} (future date exceeds as_of)",
-                                    format_epoch_days(max_day),
-                                    -age,
-                                    format_epoch_days(as_of_day)
-                                ),
-                            )
-                        } else {
-                            (
-                                age <= max_age as i64,
-                                format!(
-                                    "latest {} is {age} day(s) before {} (max {max_age})",
-                                    format_epoch_days(max_day),
-                                    format_epoch_days(as_of_day)
-                                ),
-                            )
-                        }
+            let schema_err =
+                (!st.is_temporal).then(|| format!("non-temporal column type ({})", st.dtype));
+            let normal = match st.max_day {
+                Some(max_day) => {
+                    let age = as_of_day as i64 - max_day as i64;
+                    if age < 0 {
+                        (
+                            false,
+                            format!(
+                                "latest {} is {} day(s) after {} (future date exceeds as_of)",
+                                format_epoch_days(max_day),
+                                -age,
+                                format_epoch_days(as_of_day)
+                            ),
+                        )
+                    } else {
+                        (
+                            age <= max_age as i64,
+                            format!(
+                                "latest {} is {age} day(s) before {} (max {max_age})",
+                                format_epoch_days(max_day),
+                                format_epoch_days(as_of_day)
+                            ),
+                        )
                     }
-                    None => (false, "no non-null dates available".to_string()),
                 }
+                None => (false, "no non-null dates available".to_string()),
             };
-            results.push(RuleResult {
-                column: rule.column.clone(),
-                check: format!("max_age_days <= {max_age}"),
-                dimension: rule.dimension.unwrap_or(DqDimension::Timeliness),
-                severity,
-                rationale: rationale.clone(),
-                passed,
-                detail,
-            });
+            push_res(
+                format!("max_age_days <= {max_age}"),
+                DqDimension::Timeliness,
+                schema_err,
+                normal,
+            );
         }
     }
 
@@ -1076,6 +2001,94 @@ pub fn check_file_with_options(
         all_passed: failed_count == 0,
         dimensions,
         results,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RulePackSummary {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub rule_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RulesListReport {
+    pub directory: String,
+    pub templates: Vec<RulePackSummary>,
+}
+
+/// Discover and validate `.json` rule-pack templates inside `dir` in deterministic filename order.
+pub fn list_rule_packs(dir: &Path) -> Result<RulesListReport> {
+    let meta = std::fs::metadata(dir).map_err(|e| {
+        Error::Io(std::io::Error::new(
+            e.kind(),
+            format!("rules directory '{}': {e}", dir.display()),
+        ))
+    })?;
+    if !meta.is_dir() {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("rules path '{}' is not a directory", dir.display()),
+        )));
+    }
+
+    let mut json_paths: Vec<std::path::PathBuf> = Vec::new();
+    for entry_res in std::fs::read_dir(dir)? {
+        let entry = entry_res?;
+        let fname = entry.file_name();
+        if fname.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let is_json = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        if !is_json {
+            continue;
+        }
+        let entry_meta = std::fs::metadata(&path).map_err(|e| {
+            Error::Io(std::io::Error::new(
+                e.kind(),
+                format!("rules entry '{}': {e}", path.display()),
+            ))
+        })?;
+        if entry_meta.is_dir() {
+            continue;
+        }
+        json_paths.push(path);
+    }
+    json_paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+
+    let mut templates = Vec::with_capacity(json_paths.len());
+    for p in json_paths {
+        let rs = load_rules(&p).map_err(|e| match e {
+            Error::RulesParse(se) => Error::InvalidRule(format!(
+                "rules '{}' failed to parse JSON: {se}",
+                p.display()
+            )),
+            Error::InvalidRule(msg) if !msg.starts_with("rules '") => {
+                Error::InvalidRule(format!("rules '{}': {msg}", p.display()))
+            }
+            other => other,
+        })?;
+        templates.push(RulePackSummary {
+            path: p.display().to_string(),
+            name: non_empty_trimmed(&rs.name),
+            version: non_empty_trimmed(&rs.version),
+            description: non_empty_trimmed(&rs.description),
+            rule_count: rs.rules.len(),
+        });
+    }
+
+    Ok(RulesListReport {
+        directory: dir.display().to_string(),
+        templates,
     })
 }
 
@@ -1128,7 +2141,7 @@ pub fn infer_rules(path: &Path) -> Result<RuleSet> {
         total_rows += n;
         for (ci, st) in states.iter_mut().enumerate() {
             let col = batch.column(ci);
-            st.nulls += col.null_count();
+            st.nulls += col.logical_null_count();
             if is_numeric(&st.dtype) {
                 for row in 0..n {
                     match extract_num_sample(col.as_ref(), row) {
@@ -1142,20 +2155,15 @@ pub fn infer_rules(path: &Path) -> Result<RuleSet> {
                         }
                     }
                 }
-            } else if matches!(
-                st.dtype,
-                DataType::Utf8
-                    | DataType::LargeUtf8
-                    | DataType::Utf8View
-                    | DataType::Boolean
-                    | DataType::Dictionary(_, _)
-            ) && !st.format_error
+            } else if (is_string_or_str_dict(&st.dtype) || st.dtype == DataType::Boolean)
+                && !st.format_error
                 && !st.distinct_capped
             {
+                let col_nulls = col.logical_nulls();
                 match ArrayFormatter::try_new(col.as_ref(), &fmt_opts) {
                     Ok(formatter) => {
                         for row in 0..n {
-                            if col.is_null(row) {
+                            if col_nulls.as_ref().is_some_and(|nb| nb.is_null(row)) {
                                 continue;
                             }
                             let s = formatter.value(row).to_string();
@@ -1272,6 +2280,7 @@ mod tests {
     use arrow::array::{DictionaryArray, Int32Array, RecordBatch, StringArray};
     use arrow_schema::{Field, Schema};
     use parquet::arrow::ArrowWriter;
+    use std::fs::File;
     use std::sync::Arc;
 
     #[test]
@@ -1839,6 +2848,375 @@ mod tests {
         let serialized = serde_json::to_value(&report.dimensions[0]).unwrap();
         assert_eq!(serialized["status"], "PASS");
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn conditional_when_rules_and_list_rule_packs() {
+        use arrow::array::{BooleanArray, Date32Array, Int64Array, UInt64Array};
+        use arrow::datatypes::Int32Type;
+        use std::io::Write;
+
+        let path = std::env::temp_dir().join("dataslice_test_when_rules.parquet");
+        let d1 = parse_iso_date("2025-01-10").unwrap();
+        let d2 = parse_iso_date("2025-02-15").unwrap();
+        // Dictionary(Int32, Utf8) where key=2 points to a NULL entry in dictionary values!
+        let dict_vals = StringArray::from(vec![Some("IR"), Some("CREDIT"), None]);
+        let dict_keys = Int32Array::from(vec![Some(0), Some(1), Some(2), None]);
+        let dict_arr = DictionaryArray::<Int32Type>::try_new(dict_keys, Arc::new(dict_vals))
+            .expect("valid dictionary");
+        // Non-string dictionary (Dictionary(Int32, Int64))
+        let int_dict_vals = Int64Array::from(vec![100, 200]);
+        let int_dict_keys = Int32Array::from(vec![0, 1, 0, 1]);
+        let int_dict_arr =
+            DictionaryArray::<Int32Type>::try_new(int_dict_keys, Arc::new(int_dict_vals))
+                .expect("valid int dictionary");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("segment", DataType::Utf8, true),
+            Field::new(
+                "desk_dict",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true,
+            ),
+            Field::new(
+                "code_dict",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int64)),
+                false,
+            ),
+            Field::new("is_defaulted", DataType::Boolean, true),
+            Field::new("seq_id", DataType::Int64, false),
+            Field::new("big_u64", DataType::UInt64, false),
+            Field::new("as_of_date", DataType::Date32, false),
+            Field::new("lgd", DataType::Float64, true),
+            Field::new("maturity", DataType::Float64, false),
+            Field::new("wild_num", DataType::Float64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    Some("RETAIL"),
+                    Some("CORP"),
+                    Some("RETAIL"),
+                    None,
+                ])),
+                Arc::new(dict_arr),
+                Arc::new(int_dict_arr),
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    Some(false),
+                    Some(false),
+                    None,
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    9_007_199_254_740_993_i64,
+                    9_007_199_254_740_992_i64,
+                    10,
+                    20,
+                ])),
+                Arc::new(UInt64Array::from(vec![
+                    (i64::MAX as u64) + 50,
+                    (i64::MAX as u64) + 5,
+                    1,
+                    2,
+                ])),
+                Arc::new(Date32Array::from(vec![d1, d2, d1, d2])),
+                Arc::new(Float64Array::from(vec![Some(0.4), None, None, Some(1.5)])),
+                Arc::new(Float64Array::from(vec![25.0, 50.0, 30.0, 40.0])),
+                Arc::new(Float64Array::from(vec![
+                    10.0,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NAN,
+                ])),
+            ],
+        )
+        .unwrap();
+        let file = File::create(&path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let rules: RuleSet = serde_json::from_str(
+            r#"{
+                "rules": [
+                    {
+                        "column": "lgd",
+                        "max_null_pct": 0.0,
+                        "when": {"column": "is_defaulted", "eq": true}
+                    },
+                    {
+                        "column": "maturity",
+                        "max": 35.0,
+                        "when": {"column": "segment", "eq": "RETAIL"}
+                    },
+                    {
+                        "column": "lgd",
+                        "max": 1.0,
+                        "when": {"column": "segment", "is_null": false}
+                    },
+                    {
+                        "column": "maturity",
+                        "max": 30.0,
+                        "when": {"column": "seq_id", "eq": 9007199254740993}
+                    },
+                    {
+                        "column": "maturity",
+                        "max": 35.0,
+                        "when": {"column": "as_of_date", "eq": "2025-01-10"}
+                    },
+                    {
+                        "column": "maturity",
+                        "max": 35.0,
+                        "when": {"column": "segment", "eq": "RETIAL"}
+                    },
+                    {
+                        "column": "maturity",
+                        "max": 35.0,
+                        "when": {"column": "segment", "eq": "SOV"},
+                        "allow_empty_match": true
+                    },
+                    {
+                        "column": "maturity",
+                        "max": 100.0,
+                        "when": {"column": "maturity", "eq": "NOT_A_NUMBER"},
+                        "allow_empty_match": true
+                    },
+                    {
+                        "column": "maturity",
+                        "min": 0.0
+                    },
+                    {
+                        "column": "maturity",
+                        "max": 50.0,
+                        "when": {"column": "desk_dict", "in_values": ["IR", "CREDIT"]}
+                    },
+                    {
+                        "column": "desk_dict",
+                        "max_null_pct": 0.0,
+                        "when": {"column": "desk_dict", "ne": "CREDIT"}
+                    },
+                    {
+                        "column": "maturity",
+                        "max": 100.0,
+                        "when": {"column": "code_dict", "eq": "100"},
+                        "allow_empty_match": true
+                    },
+                    {
+                        "column": "wild_num",
+                        "max": 100.0,
+                        "when": {"column": "wild_num", "gt": 0.0}
+                    },
+                    {
+                        "column": "wild_num",
+                        "min": -100.0,
+                        "when": {"column": "wild_num", "lt": 0.0}
+                    },
+                    {
+                        "column": "maturity",
+                        "max": 25.0,
+                        "when": {"column": "big_u64", "gt": 9223372036854775817}
+                    },
+                    {
+                        "column": "maturity",
+                        "min": 40.0,
+                        "when": {
+                            "column": "as_of_date",
+                            "gt": "2025-01-10",
+                            "lte": "2025-02-15",
+                            "in_values": ["2025-02-15"]
+                        }
+                    },
+                    {
+                        "column": "segment",
+                        "min": 0.0,
+                        "when": {"column": "segment", "eq": "SOV"},
+                        "allow_empty_match": true
+                    },
+                    {
+                        "column": "maturity",
+                        "max": 45.0,
+                        "when": {"column": "segment", "is_null": true}
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let rep = check_file(&path, &rules).unwrap();
+        assert_eq!(rep.results.len(), 18);
+        assert!(rep.results[0].passed); // 1 defaulted row, lgd=0.4 non-null
+        assert_eq!(rep.results[0].evaluated_rows, Some(1));
+        assert!(rep.results[1].passed); // 2 RETAIL rows (25, 30 <= 35), ignores CORP 50
+        assert_eq!(rep.results[1].evaluated_rows, Some(2));
+        assert!(rep.results[2].passed); // ignores row 3 (segment=null, lgd=1.5)
+        assert_eq!(rep.results[2].evaluated_rows, Some(3));
+        assert!(rep.results[3].passed); // exact Int64 2^53+1 matches only row 0 (25 <= 30)
+        assert_eq!(rep.results[3].evaluated_rows, Some(1));
+        assert!(rep.results[4].passed); // 2 rows on 2025-01-10 (25, 30 <= 35)
+        assert_eq!(rep.results[4].evaluated_rows, Some(2));
+        assert!(!rep.results[5].passed); // 0 matched rows ("RETIAL" typo) fails by default
+        assert_eq!(rep.results[5].evaluated_rows, Some(0));
+        assert!(rep.results[6].passed); // 0 matched rows allowed by allow_empty_match: true
+        assert!(!rep.results[7].passed); // incompatible predicate MUST fail closed + evaluated_rows: None!
+        assert!(rep.results[7].evaluated_rows.is_none());
+        assert!(rep.results[7]
+            .detail
+            .starts_with("incompatible 'when' predicate: "));
+        assert!(rep.results[8].passed);
+        assert!(rep.results[8].evaluated_rows.is_none());
+        // Dictionary(Int32, Utf8): key=2 points to NULL value, so only rows 0 ("IR") and 1 ("CREDIT") match!
+        assert!(rep.results[9].passed);
+        assert_eq!(rep.results[9].evaluated_rows, Some(2));
+        assert!(rep.results[10].passed); // ne: "CREDIT" skips BOTH key=3 (key null) AND key=2 (dict value null), matching only row 0 ("IR")!
+        assert_eq!(rep.results[10].evaluated_rows, Some(1));
+        assert!(!rep.results[11].passed); // Dictionary(Int32, Int64) is NOT a string dict -> fails closed!
+        assert!(rep.results[11].evaluated_rows.is_none());
+        // +Inf matches gt: 0.0 (rows 0 and 1 -> 2 rows; NaN at row 3 is skipped), then max <= 100 fails on +Inf!
+        assert!(!rep.results[12].passed);
+        assert_eq!(rep.results[12].evaluated_rows, Some(2));
+        assert!(rep.results[12].detail.contains("1 +Inf"));
+        // -Inf matches lt: 0.0 (row 2 -> 1 row; NaN skipped), then min >= -100 fails on -Inf!
+        assert!(!rep.results[13].passed);
+        assert_eq!(rep.results[13].evaluated_rows, Some(1));
+        assert!(rep.results[13].detail.contains("1 -Inf"));
+        // u64 > i64::MAX exact comparison: (i64::MAX + 50) > (i64::MAX + 10) matches only row 0 (maturity=25)
+        assert!(rep.results[14].passed);
+        assert_eq!(rep.results[14].evaluated_rows, Some(1));
+        // temporal gt + lte + in_values matches rows 1 & 3 (2025-02-15, maturity 50 & 40 >= 40)
+        assert!(rep.results[15].passed);
+        assert_eq!(rep.results[15].evaluated_rows, Some(2));
+        // target-column schema mismatch (`segment` is Utf8, `min: 0.0`) MUST fail closed even on 0 matched rows + allow_empty_match: true!
+        assert!(!rep.results[16].passed);
+        assert!(rep.results[16].detail.contains("non-numeric column type"));
+        // is_null: true matches row 3 (maturity 40 <= 45)
+        assert!(rep.results[17].passed);
+        assert_eq!(rep.results[17].evaluated_rows, Some(1));
+
+        // Unconditional & when_error rules omit evaluated_rows in JSON; valid conditional rules include it
+        let json_val = serde_json::to_value(&rep).unwrap();
+        assert_eq!(json_val["results"][1]["evaluated_rows"], 2);
+        assert!(json_val["results"][7].get("evaluated_rows").is_none());
+        assert!(json_val["results"][8].get("evaluated_rows").is_none());
+
+        // CSV all-empty column (`DataType::Null` / `NullArray`): logical_nulls & logical_null_count
+        let csv_path = std::env::temp_dir().join("dataslice_test_null_array.csv");
+        {
+            let mut cf = File::create(&csv_path).unwrap();
+            writeln!(cf, "id,empty_col,val").unwrap();
+            writeln!(cf, "1,,10").unwrap();
+            writeln!(cf, "2,,20").unwrap();
+        }
+        let csv_rules: RuleSet = serde_json::from_str(
+            r#"{
+                "rules": [
+                    {"column": "empty_col", "max_null_pct": 0.0},
+                    {"column": "val", "max": 25.0, "when": {"column": "empty_col", "is_null": true}},
+                    {"column": "val", "max": 5.0, "when": {"column": "empty_col", "is_null": false}, "allow_empty_match": true}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let csv_rep = check_file(&csv_path, &csv_rules).unwrap();
+        assert!(!csv_rep.results[0].passed); // 100% null MUST fail max_null_pct <= 0.0!
+        assert!(csv_rep.results[0].detail.contains("100.00% (2 nulls)"));
+        assert!(csv_rep.results[1].passed); // is_null: true matches both rows!
+        assert_eq!(csv_rep.results[1].evaluated_rows, Some(2));
+        assert!(csv_rep.results[2].passed); // is_null: false matches 0 rows!
+        assert_eq!(csv_rep.results[2].evaluated_rows, Some(0));
+        // infer_rules on CSV with DataType::Null column must round-trip cleanly too
+        let csv_inferred = infer_rules(&csv_path).unwrap();
+        assert!(check_file(&csv_path, &csv_inferred).unwrap().all_passed);
+        let _ = std::fs::remove_file(&csv_path);
+
+        // Validation rejections for bad / contradictory predicates
+        for bad_pred in [
+            r#"{"rules":[{"column":"lgd","min":0.0,"allow_empty_match":true}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":""}}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":"segment"}}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":"segment","is_null":true,"eq":"CORP"}}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":"segment","in_values":[]}}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":"is_defaulted","gt":true}}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":"is_defaulted","eq":true,"in_values":["true"]}}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":"segment","eq":"A","ne":"A"}}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":"x","eq":5,"ne":5.0}}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":"x","eq":-0.0,"ne":0.0}}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":"x","gt":10,"lt":5}}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":"x","gt":10,"lte":10.0}}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":"x","eq":5,"gt":5}}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":"x","eq":5,"in_values":["5"]}}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":"x","gt":10,"lt":"2025-01-01"}}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":"d","gt":"not-a-date"}}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":"d","gt":"2025-02-01","lt":"2025-01-01"}}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":"d","gt":"2025-02-01","in_values":["2025-01-15"]}}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":"segment","eq":"SOV","in_values":["CORP","RETAIL"]}}]}"#,
+            r#"{"rules":[{"column":"lgd","min":0.0,"when":{"column":"segment","ne":"SOV","in_values":["SOV"]}}]}"#,
+        ] {
+            let parsed = serde_json::from_str::<RuleSet>(bad_pred).unwrap();
+            assert!(
+                validate_rules(&parsed).is_err(),
+                "expected err for {bad_pred}"
+            );
+        }
+
+        // list_rule_packs discovers and validates all bundled templates in repo rules/
+        let repo_rules = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("rules");
+        let listed = list_rule_packs(&repo_rules).unwrap();
+        assert!(listed.templates.len() >= 2);
+        assert!(listed
+            .templates
+            .iter()
+            .any(|t| t.path.ends_with("credit_irb_template.json")));
+        assert!(listed
+            .templates
+            .iter()
+            .any(|t| t.path.ends_with("market_risk_ima_template.json")));
+
+        // list_rule_packs edge cases: empty dir, dotfile ignored, subdirectory named *.json ignored,
+        // non-ruleset JSON errors with filename context, and Unix FIFO rejected without blocking.
+        let tmp_rules_dir = std::env::temp_dir().join("dataslice_test_rules_list_dir");
+        let _ = std::fs::remove_dir_all(&tmp_rules_dir);
+        std::fs::create_dir_all(tmp_rules_dir.join("nested.json")).unwrap();
+        File::create(tmp_rules_dir.join(".hidden_bad.json"))
+            .unwrap()
+            .write_all(b"not valid json")
+            .unwrap();
+        let empty_listed = list_rule_packs(&tmp_rules_dir).unwrap();
+        assert!(empty_listed.templates.is_empty());
+
+        let bad_json_path = tmp_rules_dir.join("not_a_ruleset.json");
+        File::create(&bad_json_path)
+            .unwrap()
+            .write_all(br#"{"hello": "world"}"#)
+            .unwrap();
+        let bad_err = list_rule_packs(&tmp_rules_dir).unwrap_err().to_string();
+        assert!(
+            bad_err.contains("not_a_ruleset.json"),
+            "expected filename in error, got: {bad_err}"
+        );
+        let _ = std::fs::remove_file(&bad_json_path);
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let fifo_path = tmp_rules_dir.join("fifo_pack.json");
+            let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+            let fifo_err = list_rule_packs(&tmp_rules_dir).unwrap_err().to_string();
+            assert!(
+                fifo_err.contains("fifo_pack.json") && fifo_err.contains("not a regular file"),
+                "expected non-regular-file error with filename, got: {fifo_err}"
+            );
+            let load_fifo_err = load_rules(&fifo_path).unwrap_err().to_string();
+            assert!(load_fifo_err.contains("not a regular file"));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_rules_dir);
         let _ = std::fs::remove_file(&path);
     }
 }
