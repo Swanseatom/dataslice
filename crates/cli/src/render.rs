@@ -1,6 +1,6 @@
 use std::io::{self, IsTerminal, Write};
 
-use crate::fmt::{fmt_num, fmt_version, non_empty, sanitize_term};
+use crate::fmt::{detail_has_inline_samples, fmt_num, fmt_version, non_empty, sanitize_term};
 use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, Color, ContentArrangement, Table};
 use dataslice_core::check::{CheckReport, RulesListReport};
 use dataslice_core::corr::CorrReport;
@@ -832,13 +832,24 @@ pub fn write_check(out: &mut impl Write, report: &CheckReport) -> io::Result<()>
             }
             _ => Cell::new(r.severity.as_str()),
         };
+        let detail_txt = if !r.samples.is_empty() && !detail_has_inline_samples(&r.check) {
+            let s = r
+                .samples
+                .iter()
+                .map(|v| sanitize_term(v))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{} (samples: {s})", sanitize_term(&r.detail))
+        } else {
+            sanitize_term(&r.detail)
+        };
         let mut row = vec![
             status,
             sev_cell,
             Cell::new(r.dimension.as_str()),
             Cell::new(sanitize_term(&r.column)),
             Cell::new(sanitize_term(&r.check)),
-            Cell::new(sanitize_term(&r.detail)),
+            Cell::new(detail_txt),
         ];
         if has_rationale {
             row.push(Cell::new(
@@ -985,6 +996,7 @@ mod tests {
                 evaluated_rows: None,
                 passed: false,
                 detail: "actual 50.00%".to_string(),
+                samples: vec![],
             }],
         };
         let mut buf = Vec::new();

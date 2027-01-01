@@ -1,5 +1,5 @@
 use crate::charts;
-use crate::fmt::{fmt_num, fmt_version, non_empty};
+use crate::fmt::{detail_has_inline_samples, fmt_num, fmt_version, non_empty};
 use dataslice_core::check::{CheckReport, RulesListReport};
 use dataslice_core::corr::{CorrMethod, CorrReport};
 use dataslice_core::diff::DiffReport;
@@ -590,13 +590,23 @@ pub(crate) fn check_body_html(report: &CheckReport) -> String {
         } else {
             "<span class=\"badge fail\">FAIL</span>"
         };
+        let detail_html = if !r.samples.is_empty() && !detail_has_inline_samples(&r.check) {
+            let s = r
+                .samples
+                .iter()
+                .map(|v| format!("<code>{}</code>", esc(v)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{} (samples: {s})", esc(&r.detail))
+        } else {
+            esc(&r.detail)
+        };
         b.push_str(&format!(
-            "<tr><td>{badge}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td>{}</td>",
+            "<tr><td>{badge}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td>{detail_html}</td>",
             r.severity.as_str(),
             r.dimension.as_str(),
             esc(&r.column),
             esc(&r.check),
-            esc(&r.detail)
         ));
         if has_rationale {
             b.push_str(&format!(
@@ -715,6 +725,7 @@ mod tests {
                     evaluated_rows: None,
                     passed: true,
                     detail: "all unique".to_string(),
+                    samples: vec![],
                 },
                 RuleResult {
                     column: "lgd".to_string(),
@@ -725,6 +736,7 @@ mod tests {
                     evaluated_rows: None,
                     passed: false,
                     detail: "actual max 1.2".to_string(),
+                    samples: vec!["1.2".to_string()],
                 },
             ],
         }

@@ -620,6 +620,7 @@ mod tests {
             evaluated_rows: None,
             passed: true,
             detail: "ok".to_string(),
+            samples: vec![],
         }];
         assert!(dq_severity_svg(&passing_rules).is_empty());
 
@@ -633,6 +634,7 @@ mod tests {
             evaluated_rows: None,
             passed: false,
             detail: "actual 1.5".to_string(),
+            samples: vec!["1.5".to_string()],
         });
         let sev = dq_severity_svg(&mixed);
         assert!(sev.contains("Failed rules by severity (1)"));
