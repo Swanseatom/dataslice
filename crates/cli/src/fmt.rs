@@ -32,6 +32,13 @@ pub fn fmt_version(v: &str) -> &str {
     }
 }
 
+/// Return `true` for rule check names whose `detail` string already embeds sample values
+/// (`allowed_values`, `no_whitespace`, `pattern /.../`), optionally followed by a ` [when ...]` suffix.
+pub fn detail_has_inline_samples(check: &str) -> bool {
+    let base = check.split(" [").next().unwrap_or(check);
+    matches!(base, "allowed_values" | "no_whitespace") || base.starts_with("pattern /")
+}
+
 /// Sanitize untrusted text for terminal output: collapse newlines/tabs to spaces and strip
 /// C0/C1 control characters (including ANSI/OSC escape sequences).
 pub fn sanitize_term(s: &str) -> String {

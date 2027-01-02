@@ -252,6 +252,9 @@ pub struct DimensionSummary {
     pub status: DimensionStatus,
 }
 
+const MAX_FAIL_SAMPLES: usize = 5;
+const NS_PER_DAY: i128 = SECS_PER_DAY as i128 * 1_000_000_000;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RuleResult {
     pub column: String,
@@ -264,6 +267,8 @@ pub struct RuleResult {
     pub evaluated_rows: Option<usize>,
     pub passed: bool,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub samples: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -729,6 +734,47 @@ struct ColCmpState {
     violations: usize,
     non_finite: usize,
     incompatible: bool,
+    samples: Vec<String>,
+}
+
+fn push_sample(buf: &mut Vec<String>, val: String) {
+    if buf.len() < MAX_FAIL_SAMPLES && !buf.iter().any(|s| s == &val) {
+        buf.push(val);
+    }
+}
+
+fn fmt_exact_num(v: ExactNum) -> String {
+    match v {
+        ExactNum::Int(i) => i.to_string(),
+        ExactNum::Float(f) => format!("{f}"),
+        ExactNum::PosInf => "+Inf".to_string(),
+        ExactNum::NegInf => "-Inf".to_string(),
+        ExactNum::NaN => "NaN".to_string(),
+    }
+}
+
+fn fmt_epoch_ns(ns: i128) -> String {
+    let Ok(day) = i32::try_from(ns.div_euclid(NS_PER_DAY)) else {
+        return format!("{ns}ns");
+    };
+    let rem_ns = ns.rem_euclid(NS_PER_DAY);
+    let date = format_epoch_days(day);
+    if rem_ns == 0 {
+        date
+    } else {
+        let secs = rem_ns / 1_000_000_000;
+        let sub_ns = rem_ns % 1_000_000_000;
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        let s = secs % 60;
+        if sub_ns == 0 {
+            format!("{date}T{h:02}:{m:02}:{s:02}Z")
+        } else {
+            let frac = format!("{sub_ns:09}");
+            let frac = frac.trim_end_matches('0');
+            format!("{date}T{h:02}:{m:02}:{s:02}.{frac}Z")
+        }
+    }
 }
 
 fn is_string_or_str_dict(dt: &DataType) -> bool {
@@ -861,23 +907,45 @@ fn eval_cross_col(
                 (Some(ExactNum::Int(a)), Some(ExactNum::Int(b))) => {
                     if !cmp(a.cmp(&b)) {
                         st.violations += 1;
+                        if st.samples.len() < MAX_FAIL_SAMPLES {
+                            push_sample(&mut st.samples, format!("({a}, {b})"));
+                        }
                     }
                 }
                 (Some(ExactNum::Float(a)), Some(ExactNum::Float(b))) => match a.partial_cmp(&b) {
                     Some(ord) if cmp(ord) => {}
-                    _ => st.violations += 1,
+                    _ => {
+                        st.violations += 1;
+                        if st.samples.len() < MAX_FAIL_SAMPLES {
+                            push_sample(&mut st.samples, format!("({a}, {b})"));
+                        }
+                    }
                 },
                 (Some(ExactNum::Int(i)), Some(ExactNum::Float(f))) => {
                     if !cmp(cmp_int_float(i, f)) {
                         st.violations += 1;
+                        if st.samples.len() < MAX_FAIL_SAMPLES {
+                            push_sample(&mut st.samples, format!("({i}, {f})"));
+                        }
                     }
                 }
                 (Some(ExactNum::Float(f)), Some(ExactNum::Int(i))) => {
                     if !cmp(cmp_int_float(i, f).reverse()) {
                         st.violations += 1;
+                        if st.samples.len() < MAX_FAIL_SAMPLES {
+                            push_sample(&mut st.samples, format!("({f}, {i})"));
+                        }
                     }
                 }
-                (Some(_), Some(_)) => st.non_finite += 1,
+                (Some(a), Some(b)) => {
+                    st.non_finite += 1;
+                    if st.samples.len() < MAX_FAIL_SAMPLES {
+                        push_sample(
+                            &mut st.samples,
+                            format!("({}, {})", fmt_exact_num(a), fmt_exact_num(b)),
+                        );
+                    }
+                }
                 _ => {}
             }
         } else if let (Some(a), Some(b)) = (
@@ -886,6 +954,12 @@ fn eval_cross_col(
         ) {
             if !cmp(a.cmp(&b)) {
                 st.violations += 1;
+                if st.samples.len() < MAX_FAIL_SAMPLES {
+                    push_sample(
+                        &mut st.samples,
+                        format!("({}, {})", fmt_epoch_ns(a), fmt_epoch_ns(b)),
+                    );
+                }
             }
         }
     }
@@ -1274,6 +1348,8 @@ struct ColState {
     neg_inf_count: usize,
     min: Option<f64>,
     max: Option<f64>,
+    min_samples: Vec<String>,
+    max_samples: Vec<String>,
     max_day: Option<i32>,
     bad_values: HashSet<String>,
     bad_value_count: usize,
@@ -1282,6 +1358,7 @@ struct ColState {
     pat_values: HashSet<String>,
     pat_count: usize,
     seen: HashSet<String>,
+    dup_samples: HashSet<String>,
     dup_count: usize,
     format_error: Option<String>,
     lte_state: Option<ColCmpState>,
@@ -1347,6 +1424,7 @@ pub fn check_file_with_options(
                     violations: 0,
                     non_finite: 0,
                     incompatible: !compat,
+                    samples: Vec::new(),
                 })
             }
             None => None,
@@ -1365,6 +1443,7 @@ pub fn check_file_with_options(
                     violations: 0,
                     non_finite: 0,
                     incompatible: !compat,
+                    samples: Vec::new(),
                 })
             }
             None => None,
@@ -1406,6 +1485,8 @@ pub fn check_file_with_options(
             neg_inf_count: 0,
             min: None,
             max: None,
+            min_samples: Vec::new(),
+            max_samples: Vec::new(),
             max_day: None,
             bad_values: HashSet::new(),
             bad_value_count: 0,
@@ -1414,6 +1495,7 @@ pub fn check_file_with_options(
             pat_values: HashSet::new(),
             pat_count: 0,
             seen: HashSet::new(),
+            dup_samples: HashSet::new(),
             dup_count: 0,
             format_error,
             lte_state,
@@ -1506,10 +1588,44 @@ pub fn check_file_with_options(
                         Some(NumSample::Finite(v)) => {
                             st.min = Some(st.min.map_or(v, |m| m.min(v)));
                             st.max = Some(st.max.map_or(v, |m| m.max(v)));
+                            if let Some(lo) = rule.min {
+                                if v < lo && st.min_samples.len() < MAX_FAIL_SAMPLES {
+                                    push_sample(&mut st.min_samples, format!("{v}"));
+                                }
+                            }
+                            if let Some(hi) = rule.max {
+                                if v > hi && st.max_samples.len() < MAX_FAIL_SAMPLES {
+                                    push_sample(&mut st.max_samples, format!("{v}"));
+                                }
+                            }
                         }
-                        Some(NumSample::NaN) => st.nan_count += 1,
-                        Some(NumSample::PosInf) => st.pos_inf_count += 1,
-                        Some(NumSample::NegInf) => st.neg_inf_count += 1,
+                        Some(NumSample::NaN) => {
+                            st.nan_count += 1;
+                            if rule.min.is_some() {
+                                push_sample(&mut st.min_samples, "NaN".to_string());
+                            }
+                            if rule.max.is_some() {
+                                push_sample(&mut st.max_samples, "NaN".to_string());
+                            }
+                        }
+                        Some(NumSample::PosInf) => {
+                            st.pos_inf_count += 1;
+                            if rule.min.is_some() {
+                                push_sample(&mut st.min_samples, "+Inf".to_string());
+                            }
+                            if rule.max.is_some() {
+                                push_sample(&mut st.max_samples, "+Inf".to_string());
+                            }
+                        }
+                        Some(NumSample::NegInf) => {
+                            st.neg_inf_count += 1;
+                            if rule.min.is_some() {
+                                push_sample(&mut st.min_samples, "-Inf".to_string());
+                            }
+                            if rule.max.is_some() {
+                                push_sample(&mut st.max_samples, "-Inf".to_string());
+                            }
+                        }
                     }
                 }
             }
@@ -1587,8 +1703,17 @@ pub fn check_file_with_options(
                                     }
                                 }
                             }
-                            if need_unique && !st.seen.insert(s) {
-                                st.dup_count += 1;
+                            if need_unique {
+                                if st.dup_samples.len() < MAX_FAIL_SAMPLES {
+                                    if st.seen.contains(&s) {
+                                        st.dup_count += 1;
+                                        st.dup_samples.insert(s);
+                                    } else {
+                                        st.seen.insert(s);
+                                    }
+                                } else if !st.seen.insert(s) {
+                                    st.dup_count += 1;
+                                }
                             }
                         }
                     }
@@ -1643,20 +1768,26 @@ pub fn check_file_with_options(
         let mut push_res = |check_base: String,
                             default_dim: DqDimension,
                             schema_err: Option<String>,
-                            normal: (bool, String)| {
-            let (passed, detail) = if let Some(ref err) = st.when_error {
-                (false, err.clone())
+                            normal: (bool, String),
+                            raw_samples: Vec<String>| {
+            let (passed, detail, samples) = if let Some(ref err) = st.when_error {
+                (false, err.clone(), Vec::new())
             } else if let Some(err) = schema_err {
-                (false, err)
+                (false, err, Vec::new())
             } else if let Some((p, ref d)) = empty_match_override {
-                (p, d.clone())
+                (p, d.clone(), Vec::new())
             } else if rule.when.is_some() {
                 (
                     normal.0,
                     format!("{} [{} matched rows]", normal.1, st.matched_rows),
+                    if normal.0 { Vec::new() } else { raw_samples },
                 )
             } else {
-                normal
+                (
+                    normal.0,
+                    normal.1,
+                    if normal.0 { Vec::new() } else { raw_samples },
+                )
             };
             results.push(RuleResult {
                 column: rule.column.clone(),
@@ -1667,6 +1798,7 @@ pub fn check_file_with_options(
                 evaluated_rows,
                 passed,
                 detail,
+                samples,
             });
         };
 
@@ -1684,6 +1816,7 @@ pub fn check_file_with_options(
                     actual <= max_null_pct,
                     format!("actual {actual:.2}% ({} nulls)", st.nulls),
                 ),
+                Vec::new(),
             );
         }
 
@@ -1709,6 +1842,7 @@ pub fn check_file_with_options(
                 DqDimension::Validity,
                 schema_err,
                 normal,
+                st.min_samples,
             );
         }
 
@@ -1734,6 +1868,7 @@ pub fn check_file_with_options(
                 DqDimension::Validity,
                 schema_err,
                 normal,
+                st.max_samples,
             );
         }
 
@@ -1742,11 +1877,11 @@ pub fn check_file_with_options(
                 .format_error
                 .as_ref()
                 .map(|err| format!("unsupported column type for check: {err}"));
+            let mut sample: Vec<String> = st.bad_values.into_iter().collect();
+            sample.sort();
             let normal = if st.bad_value_count == 0 {
                 (true, "all values allowed".to_string())
             } else {
-                let mut sample: Vec<String> = st.bad_values.into_iter().collect();
-                sample.sort();
                 (
                     false,
                     format!(
@@ -1765,6 +1900,7 @@ pub fn check_file_with_options(
                 DqDimension::Validity,
                 schema_err,
                 normal,
+                sample,
             );
         }
 
@@ -1773,6 +1909,8 @@ pub fn check_file_with_options(
                 .format_error
                 .as_ref()
                 .map(|err| format!("unsupported column type for check: {err}"));
+            let mut sample: Vec<String> = st.dup_samples.into_iter().collect();
+            sample.sort();
             let normal = if st.dup_count == 0 {
                 (true, "all non-null values unique".to_string())
             } else {
@@ -1783,6 +1921,7 @@ pub fn check_file_with_options(
                 DqDimension::Uniqueness,
                 schema_err,
                 normal,
+                sample,
             );
         }
 
@@ -1791,11 +1930,11 @@ pub fn check_file_with_options(
                 .format_error
                 .as_ref()
                 .map(|err| format!("unsupported column type for check: {err}"));
+            let mut sample: Vec<String> = st.ws_values.into_iter().collect();
+            sample.sort();
             let normal = if st.ws_count == 0 {
                 (true, "no leading/trailing whitespace".to_string())
             } else {
-                let mut sample: Vec<String> = st.ws_values.into_iter().collect();
-                sample.sort();
                 (
                     false,
                     format!(
@@ -1814,6 +1953,7 @@ pub fn check_file_with_options(
                 DqDimension::Validity,
                 schema_err,
                 normal,
+                sample,
             );
         }
 
@@ -1822,11 +1962,11 @@ pub fn check_file_with_options(
                 .format_error
                 .as_ref()
                 .map(|err| format!("unsupported column type for check: {err}"));
+            let mut sample: Vec<String> = st.pat_values.into_iter().collect();
+            sample.sort();
             let normal = if st.pat_count == 0 {
                 (true, "all non-null values match pattern".to_string())
             } else {
-                let mut sample: Vec<String> = st.pat_values.into_iter().collect();
-                sample.sort();
                 (
                     false,
                     format!(
@@ -1845,6 +1985,7 @@ pub fn check_file_with_options(
                 DqDimension::Validity,
                 schema_err,
                 normal,
+                sample,
             );
         }
 
@@ -1884,6 +2025,7 @@ pub fn check_file_with_options(
                 DqDimension::Consistency,
                 schema_err,
                 normal,
+                lte_st.samples.clone(),
             );
         }
 
@@ -1923,43 +2065,54 @@ pub fn check_file_with_options(
                 DqDimension::Consistency,
                 schema_err,
                 normal,
+                gte_st.samples.clone(),
             );
         }
 
         if let Some(max_age) = rule.max_age_days {
             let schema_err =
                 (!st.is_temporal).then(|| format!("non-temporal column type ({})", st.dtype));
-            let normal = match st.max_day {
+            let (normal, samples) = match st.max_day {
                 Some(max_day) => {
                     let age = as_of_day as i64 - max_day as i64;
+                    let d_str = format_epoch_days(max_day);
                     if age < 0 {
                         (
-                            false,
-                            format!(
-                                "latest {} is {} day(s) after {} (future date exceeds as_of)",
-                                format_epoch_days(max_day),
-                                -age,
-                                format_epoch_days(as_of_day)
+                            (
+                                false,
+                                format!(
+                                    "latest {d_str} is {} day(s) after {} (future date exceeds as_of)",
+                                    -age,
+                                    format_epoch_days(as_of_day)
+                                ),
                             ),
+                            vec![d_str],
                         )
                     } else {
+                        let ok = age <= max_age as i64;
                         (
-                            age <= max_age as i64,
-                            format!(
-                                "latest {} is {age} day(s) before {} (max {max_age})",
-                                format_epoch_days(max_day),
-                                format_epoch_days(as_of_day)
+                            (
+                                ok,
+                                format!(
+                                    "latest {d_str} is {age} day(s) before {} (max {max_age})",
+                                    format_epoch_days(as_of_day)
+                                ),
                             ),
+                            if ok { Vec::new() } else { vec![d_str] },
                         )
                     }
                 }
-                None => (false, "no non-null dates available".to_string()),
+                None => (
+                    (false, "no non-null dates available".to_string()),
+                    Vec::new(),
+                ),
             };
             push_res(
                 format!("max_age_days <= {max_age}"),
                 DqDimension::Timeliness,
                 schema_err,
                 normal,
+                samples,
             );
         }
     }
@@ -3218,5 +3371,136 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_rules_dir);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn failure_samples_bounded_to_five_and_omitted_when_passing() {
+        use arrow::array::Date32Array;
+
+        let path = std::env::temp_dir().join("dataslice_test_fail_samples.parquet");
+        let old_d = parse_iso_date("2024-01-01").unwrap();
+        let as_of_d = parse_iso_date("2025-01-01").unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("num", DataType::Float64, false),
+            Field::new("hi", DataType::Float64, false),
+            Field::new("id", DataType::Utf8, false),
+            Field::new("dt", DataType::Date32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Float64Array::from(vec![
+                    -10.0,
+                    -9.0,
+                    -8.0,
+                    -7.0,
+                    -6.0,
+                    -5.0,
+                    f64::NAN,
+                    100.0,
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 50.0,
+                ])),
+                Arc::new(StringArray::from(vec![
+                    "A", "A", "B", "B", "C", "C", "D", "D",
+                ])),
+                Arc::new(Date32Array::from(vec![old_d; 8])),
+            ],
+        )
+        .unwrap();
+        let file = File::create(&path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let rules: RuleSet = serde_json::from_str(
+            r#"{
+                "rules": [
+                    {"column": "num", "min": 0.0, "max": 50.0},
+                    {"column": "num", "lte_column": "hi"},
+                    {"column": "id", "unique": true},
+                    {"column": "dt", "max_age_days": 30},
+                    {"column": "hi", "min": 0.0}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let rep = check_file_with_options(
+            &path,
+            &rules,
+            &CheckOptions {
+                as_of: Some(as_of_d),
+            },
+        )
+        .unwrap();
+        // min fails, capped at 5
+        assert!(!rep.results[0].passed);
+        assert_eq!(rep.results[0].samples.len(), 5);
+        assert_eq!(rep.results[0].samples[0], "-10");
+        // max fails with NaN and 100
+        assert!(!rep.results[1].passed);
+        assert!(rep.results[1].samples.contains(&"NaN".to_string()));
+        assert!(rep.results[1].samples.contains(&"100".to_string()));
+        // lte_column fails with offending pair
+        assert!(!rep.results[2].passed);
+        assert!(rep.results[2].samples.contains(&"(100, 50)".to_string()));
+        // unique fails with duplicate keys
+        assert!(!rep.results[3].passed);
+        assert_eq!(rep.results[3].samples, vec!["A", "B", "C", "D"]);
+        // max_age_days fails with offending latest date
+        assert!(!rep.results[4].passed);
+        assert_eq!(rep.results[4].samples, vec!["2024-01-01"]);
+        // passing rule omits `samples` in JSON
+        assert!(rep.results[5].passed);
+        let j = serde_json::to_value(&rep.results[5]).unwrap();
+        assert!(j.get("samples").is_none());
+
+        let _ = std::fs::remove_file(&path);
+
+        // Temporal cross-col sub-second & pre-1970 negative timestamps preserve exact precision.
+        assert_eq!(
+            fmt_epoch_ns(1_735_732_800_500_000_000),
+            "2025-01-01T12:00:00.5Z"
+        );
+        assert_eq!(fmt_epoch_ns(-900_000_000), "1969-12-31T23:59:59.1Z");
+        assert_eq!(fmt_epoch_ns(-1_000_000_000), "1969-12-31T23:59:59Z");
+        assert!(fmt_epoch_ns(i128::MAX).ends_with("ns"));
+
+        // `when`-filtered `min` rule excludes unmatched failing rows from `samples`.
+        let wf_path = std::env::temp_dir().join("dataslice_test_when_samples.parquet");
+        let wf_schema = Arc::new(Schema::new(vec![
+            Field::new("seg", DataType::Utf8, false),
+            Field::new("val", DataType::Float64, false),
+            Field::new("tag", DataType::Utf8, false),
+        ]));
+        let wf_batch = RecordBatch::try_new(
+            wf_schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["CORP", "RETAIL", "RETAIL"])),
+                Arc::new(Float64Array::from(vec![-99.0, -5.0, 10.0])),
+                Arc::new(StringArray::from(vec!["ok", "bad ", "ok"])),
+            ],
+        )
+        .unwrap();
+        let wf_file = File::create(&wf_path).unwrap();
+        let mut wf_w = ArrowWriter::try_new(wf_file, wf_schema, None).unwrap();
+        wf_w.write(&wf_batch).unwrap();
+        wf_w.close().unwrap();
+        let wf_rules: RuleSet = serde_json::from_str(
+            r#"{
+                "rules": [
+                    {"column": "val", "min": 0.0, "when": {"column": "seg", "eq": "RETAIL"}},
+                    {"column": "val", "min": 0.0, "when": {"column": "seg", "eq": "NONE"}, "allow_empty_match": true},
+                    {"column": "tag", "no_whitespace": true}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let wf_rep = check_file(&wf_path, &wf_rules).unwrap();
+        assert_eq!(wf_rep.results[0].samples, vec!["-5"]);
+        assert!(wf_rep.results[1].samples.is_empty());
+        assert_eq!(wf_rep.results[2].samples, vec!["bad "]);
+        let _ = std::fs::remove_file(&wf_path);
     }
 }

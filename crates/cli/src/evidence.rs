@@ -56,7 +56,7 @@ pub struct EvidenceArgs<'a> {
 }
 
 pub struct EvidenceOutcome {
-    pub check: CheckReport,
+    pub report: EvidenceReport,
     /// `(fanout_rows, fanout_pct)` when `--lookup` detected duplicate-key fan-out.
     pub join_fanout: Option<(i64, f64)>,
 }
@@ -202,7 +202,6 @@ pub fn run_evidence(args: &EvidenceArgs<'_>) -> Result<EvidenceOutcome> {
     };
 
     let provenance = finalize_provenance("evidence", &snap)?;
-    let check_for_return = check_report.clone();
     let join_fanout = join_report
         .as_ref()
         .filter(|j| j.has_fanout)
@@ -263,7 +262,7 @@ pub fn run_evidence(args: &EvidenceArgs<'_>) -> Result<EvidenceOutcome> {
     )?;
 
     Ok(EvidenceOutcome {
-        check: check_for_return,
+        report: evidence,
         join_fanout,
     })
 }
@@ -313,10 +312,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            outcome.check.ruleset_name.as_deref(),
+            outcome.report.check.ruleset_name.as_deref(),
             Some("Credit IRB Template Ruleset")
         );
-        assert!(!outcome.check.dimensions.is_empty());
+        assert!(!outcome.report.check.dimensions.is_empty());
         assert!(
             outcome.join_fanout.is_some(),
             "generated counterparties.parquet contains duplicate keys causing fan-out"
@@ -614,5 +613,103 @@ mod tests {
         assert_eq!(fs::read(out_dir.join("report.json")).unwrap(), sentinel);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn evidence_tui_switches_tabs_and_renders_80x24() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let base = temp_base("evtui");
+        let fixtures_dir = base.join("fixtures");
+        let out_dir = base.join("dossier");
+        dataslice_core::gen::generate_sample_datasets(&fixtures_dir, 40, 9).unwrap();
+        let v1 = fixtures_dir.join("trades_v1.parquet");
+        let v2 = fixtures_dir.join("trades_v2.parquet");
+        let rules = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("rules")
+            .join("credit_irb_template.json");
+
+        let outcome = run_evidence(&EvidenceArgs {
+            file: &v2,
+            rules: &rules,
+            out_dir: &out_dir,
+            baseline: Some(&v1),
+            key: None,
+            lookup: None,
+            on: None,
+            corr: true,
+            corr_method: CorrMethod::Pearson,
+            date_col: Some("as_of_date"),
+            streaming: false,
+            as_of: None,
+        })
+        .unwrap();
+
+        let mut st = crate::tui::EvidenceTuiState::new(&outcome.report);
+        assert_eq!(st.tabs.len(), 4);
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        for key in ['1', '2', '3', '4', ']', '['] {
+            st.handle_key(KeyEvent::from(KeyCode::Char(key)), &outcome.report);
+            term.draw(|f| {
+                let area = f.area();
+                crate::tui::draw_evidence_view(f, area, &outcome.report, &mut st);
+            })
+            .unwrap();
+        }
+        // Searching on tab 1 blocks tab switching (`2`, `]`) and `q` quit.
+        st.handle_key(KeyEvent::from(KeyCode::Char('1')), &outcome.report);
+        st.handle_key(KeyEvent::from(KeyCode::Char('/')), &outcome.report);
+        assert!(!st.handle_key(KeyEvent::from(KeyCode::Char('2')), &outcome.report));
+        assert!(!st.handle_key(KeyEvent::from(KeyCode::Char(']')), &outcome.report));
+        assert!(!st.handle_key(KeyEvent::from(KeyCode::Char('q')), &outcome.report));
+        assert_eq!(st.current_tab(), crate::tui::EvidenceTab::Check);
+        st.handle_key(KeyEvent::from(KeyCode::Esc), &outcome.report);
+        assert!(st.handle_key(KeyEvent::from(KeyCode::Char('q')), &outcome.report));
+        let _ = fs::remove_dir_all(&base);
+
+        // 3-tab dossier (`baseline: None, corr: true`) numbers Corr as tab `3` and selects it via `'3'`.
+        let base3 = temp_base("evtui3");
+        let fix3 = base3.join("fixtures");
+        dataslice_core::gen::generate_sample_datasets(&fix3, 20, 5).unwrap();
+        let out3 = run_evidence(&EvidenceArgs {
+            file: &fix3.join("trades_v1.parquet"),
+            rules: &rules,
+            out_dir: &base3.join("dossier"),
+            baseline: None,
+            key: None,
+            lookup: None,
+            on: None,
+            corr: true,
+            corr_method: CorrMethod::Pearson,
+            date_col: Some("as_of_date"),
+            streaming: false,
+            as_of: None,
+        })
+        .unwrap();
+        let mut st3 = crate::tui::EvidenceTuiState::new(&out3.report);
+        assert_eq!(st3.tabs.len(), 3);
+        st3.handle_key(KeyEvent::from(KeyCode::Char('3')), &out3.report);
+        assert_eq!(st3.current_tab(), crate::tui::EvidenceTab::Corr);
+        term.draw(|f| {
+            let area = f.area();
+            crate::tui::draw_evidence_view(f, area, &out3.report, &mut st3);
+        })
+        .unwrap();
+        let buf3 = term.backend().buffer();
+        let s3: String = (0..buf3.area.height)
+            .map(|y| {
+                (0..buf3.area.width)
+                    .map(|x| buf3[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(s3.contains("[3 Corr]"));
+        assert!(s3.contains("1-3/[/]"));
+        let _ = fs::remove_dir_all(&base3);
     }
 }

@@ -532,6 +532,10 @@ enum Commands {
         /// Minimum failed-rule severity that causes a non-zero exit code (default: fail on any)
         #[arg(long, value_enum)]
         fail_on_severity: Option<SeverityArg>,
+
+        /// Launch interactive tabbed dossier TUI after writing the dossier files
+        #[arg(long)]
+        tui: bool,
     },
 
     /// Cryptographically verify SHA-256 checksums and file sizes in a provenance or evidence manifest
@@ -859,7 +863,11 @@ fn main() -> Result<()> {
             streaming_threshold_mb,
             as_of,
             fail_on_severity,
+            tui: use_tui,
         } => {
+            if use_tui {
+                tui::ensure_tty()?;
+            }
             let use_streaming = match baseline.as_deref() {
                 Some(b) => should_stream_pair(b, &file, streaming, streaming_threshold_mb),
                 None => should_stream(&file, streaming, streaming_threshold_mb),
@@ -881,8 +889,8 @@ fn main() -> Result<()> {
             let out_disp = fmt::sanitize_term(&out.display().to_string());
             let summary = format!(
                 "Evidence dossier written to {out_disp} ({} passed, {} failed)\n  - {}\n  - {}\n  - {}\n  - {}\n  {}\n",
-                outcome.check.passed_count,
-                outcome.check.failed_count,
+                outcome.report.check.passed_count,
+                outcome.report.check.failed_count,
                 fmt::sanitize_term(&out.join("report.html").display().to_string()),
                 fmt::sanitize_term(&out.join("report.md").display().to_string()),
                 fmt::sanitize_term(&out.join("report.json").display().to_string()),
@@ -890,7 +898,10 @@ fn main() -> Result<()> {
                 evidence::DISCLAIMER,
             );
             write_stdout_ignore_broken_pipe(summary.as_bytes())?;
-            let mut failed = should_fail_check(&outcome.check, fail_on_severity);
+            if use_tui {
+                tui::run_evidence_tui(&outcome.report)?;
+            }
+            let mut failed = should_fail_check(&outcome.report.check, fail_on_severity);
             if let (true, Some((rows, pct))) = (fail_on_fanout, outcome.join_fanout) {
                 eprintln!(
                     "FAIL: join fan-out detected in lookup check ({rows:+} rows | {pct:+.1}%)."
@@ -1045,6 +1056,7 @@ mod tests {
                     evaluated_rows: None,
                     passed: true,
                     detail: "ok".to_string(),
+                    samples: vec![],
                 },
                 RuleResult {
                     column: "note".to_string(),
@@ -1055,6 +1067,7 @@ mod tests {
                     evaluated_rows: None,
                     passed: false,
                     detail: "10%".to_string(),
+                    samples: vec![],
                 },
             ],
         };
@@ -1273,6 +1286,17 @@ mod tests {
             "--tui",
             "--fail-on-severity",
             "high"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "dataslice",
+            "evidence",
+            "data.parquet",
+            "--rules",
+            "rules.json",
+            "--out",
+            "dossier",
+            "--tui"
         ])
         .is_ok());
         assert!(Cli::try_parse_from([

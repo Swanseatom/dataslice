@@ -1,4 +1,4 @@
-use crate::fmt::{fmt_num, fmt_version, non_empty};
+use crate::fmt::{detail_has_inline_samples, fmt_num, fmt_version, non_empty};
 use dataslice_core::check::{CheckReport, RulesListReport};
 use dataslice_core::corr::{CorrMethod, CorrReport};
 use dataslice_core::diff::DiffReport;
@@ -536,24 +536,33 @@ pub fn check_md(report: &CheckReport) -> String {
     }
     for r in &report.results {
         let status = if r.passed { "PASS" } else { "FAIL" };
+        let detail_md = if !r.samples.is_empty() && !detail_has_inline_samples(&r.check) {
+            let s = r
+                .samples
+                .iter()
+                .map(|v| md_code(v))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{} (samples: {s})", md_cell(&r.detail))
+        } else {
+            md_cell(&r.detail)
+        };
         if has_rationale {
             out.push_str(&format!(
-                "| {status} | {} | {} | {} | {} | {} | {} |\n",
+                "| {status} | {} | {} | {} | {} | {detail_md} | {} |\n",
                 r.severity.as_str(),
                 r.dimension.as_str(),
                 md_code(&r.column),
                 md_code(&r.check),
-                md_cell(&r.detail),
                 md_cell(non_empty(&r.rationale).unwrap_or(""))
             ));
         } else {
             out.push_str(&format!(
-                "| {status} | {} | {} | {} | {} | {} |\n",
+                "| {status} | {} | {} | {} | {} | {detail_md} |\n",
                 r.severity.as_str(),
                 r.dimension.as_str(),
                 md_code(&r.column),
                 md_code(&r.check),
-                md_cell(&r.detail)
             ));
         }
     }
@@ -664,6 +673,7 @@ mod tests {
                     evaluated_rows: None,
                     passed: true,
                     detail: "all unique".to_string(),
+                    samples: vec![],
                 },
                 RuleResult {
                     column: "col\\|<script>alert(1)</script>\\|x".to_string(),
@@ -674,6 +684,7 @@ mod tests {
                     evaluated_rows: None,
                     passed: false,
                     detail: "actual min -1".to_string(),
+                    samples: vec!["-1".to_string()],
                 },
             ],
         }

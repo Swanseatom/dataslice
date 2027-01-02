@@ -1,4 +1,7 @@
-use crate::fmt::{fmt_num as fmt_opt, fmt_version, non_empty, sanitize_term};
+use crate::evidence::EvidenceReport;
+use crate::fmt::{
+    detail_has_inline_samples, fmt_num as fmt_opt, fmt_version, non_empty, sanitize_term,
+};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -1121,6 +1124,9 @@ impl CheckTuiState {
                         || r.detail.to_ascii_lowercase().contains(&q)
                         || r.dimension.as_str().contains(&q)
                         || r.severity.as_str().contains(&q)
+                        || r.samples
+                            .iter()
+                            .any(|s| s.to_ascii_lowercase().contains(&q))
                         || r.rationale
                             .as_deref()
                             .is_some_and(|s| s.to_ascii_lowercase().contains(&q));
@@ -1386,7 +1392,7 @@ pub(crate) fn draw_check_body(
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(5),
-            Constraint::Length(9.min(area.height / 2)),
+            Constraint::Length(10.min(area.height / 2)),
         ])
         .split(body[1]);
 
@@ -1494,6 +1500,18 @@ pub(crate) fn draw_check_body(
                     Span::raw(sanitize_term(&r.detail)),
                 ]),
             ];
+            if !r.samples.is_empty() && !detail_has_inline_samples(&r.check) {
+                let s = r
+                    .samples
+                    .iter()
+                    .map(|v| sanitize_term(v))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(Line::from(vec![
+                    Span::styled("Samples: ", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::raw(s),
+                ]));
+            }
             if let Some(rat) = non_empty(&r.rationale) {
                 if right[1].height >= 12 {
                     lines.push(Line::from(""));
@@ -1616,11 +1634,16 @@ pub(crate) fn draw_check_view(
     frame.render_widget(Paragraph::new(footer_line), outer[2]);
 }
 
-pub fn run_check_tui(report: &CheckReport) -> Result<()> {
+pub fn ensure_tty() -> Result<()> {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         anyhow::bail!("--tui requires an interactive terminal (TTY)");
     }
+    Ok(())
+}
+
+pub fn run_check_tui(report: &CheckReport) -> Result<()> {
+    ensure_tty()?;
     let mut terminal =
         ratatui::try_init().map_err(|e| anyhow::anyhow!("failed to initialize terminal: {e}"))?;
     let res = run_check_tui_loop(&mut terminal, report);
@@ -1645,6 +1668,540 @@ fn run_check_tui_loop(terminal: &mut ratatui::DefaultTerminal, report: &CheckRep
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Tabbed Evidence Dossier TUI (`dataslice evidence --tui`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EvidenceTab {
+    Check,
+    Profile,
+    Diff,
+    Corr,
+}
+
+impl EvidenceTab {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Check => "DQ Pillars",
+            Self::Profile => "Profile",
+            Self::Diff => "Diff",
+            Self::Corr => "Corr",
+        }
+    }
+}
+
+pub(crate) struct EvidenceTuiState {
+    pub tabs: Vec<EvidenceTab>,
+    pub active_tab: usize,
+    pub check: CheckTuiState,
+    pub profile_list: ListState,
+    pub diff_list: ListState,
+    pub corr_list: ListState,
+}
+
+impl EvidenceTuiState {
+    pub fn new(evidence: &EvidenceReport) -> Self {
+        let mut tabs = vec![EvidenceTab::Check, EvidenceTab::Profile];
+        if evidence.diff.is_some() {
+            tabs.push(EvidenceTab::Diff);
+        }
+        if evidence.corr.is_some() {
+            tabs.push(EvidenceTab::Corr);
+        }
+        let mut profile_list = ListState::default();
+        profile_list.select((!evidence.profile.column_profiles.is_empty()).then_some(0));
+        let mut diff_list = ListState::default();
+        let diff_len = evidence
+            .diff
+            .as_ref()
+            .map_or(0, |d| d.numeric_drifts.len() + d.category_drifts.len());
+        diff_list.select((diff_len > 0).then_some(0));
+        let mut corr_list = ListState::default();
+        let corr_len = evidence.corr.as_ref().map_or(0, |c| c.top_pairs.len());
+        corr_list.select((corr_len > 0).then_some(0));
+        Self {
+            tabs,
+            active_tab: 0,
+            check: CheckTuiState::new(&evidence.check),
+            profile_list,
+            diff_list,
+            corr_list,
+        }
+    }
+
+    pub fn current_tab(&self) -> EvidenceTab {
+        self.tabs[self.active_tab]
+    }
+
+    pub fn handle_key(
+        &mut self,
+        key: crossterm::event::KeyEvent,
+        evidence: &EvidenceReport,
+    ) -> bool {
+        if key.kind != KeyEventKind::Press {
+            return false;
+        }
+        if is_ctrl_c(&key) {
+            return true;
+        }
+        let check_searching = self.current_tab() == EvidenceTab::Check && self.check.searching;
+        if !check_searching {
+            match key.code {
+                KeyCode::Char(c @ '1'..='4') => {
+                    let idx = (c as usize) - ('1' as usize);
+                    if idx < self.tabs.len() {
+                        self.active_tab = idx;
+                    }
+                    return false;
+                }
+                KeyCode::Char(']') => {
+                    self.active_tab = (self.active_tab + 1) % self.tabs.len();
+                    return false;
+                }
+                KeyCode::Char('[') => {
+                    self.active_tab = if self.active_tab == 0 {
+                        self.tabs.len() - 1
+                    } else {
+                        self.active_tab - 1
+                    };
+                    return false;
+                }
+                _ => {}
+            }
+        }
+
+        match self.current_tab() {
+            EvidenceTab::Check => self.check.handle_key(key, &evidence.check),
+            EvidenceTab::Profile => {
+                let len = evidence.profile.column_profiles.len();
+                match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => true,
+                    KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                        let next = self.profile_list.selected().map_or(0, |i| (i + 1) % len);
+                        self.profile_list.select(Some(next));
+                        false
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                        let prev = self.profile_list.selected().map_or(0, |i| {
+                            if i == 0 {
+                                len - 1
+                            } else {
+                                i - 1
+                            }
+                        });
+                        self.profile_list.select(Some(prev));
+                        false
+                    }
+                    _ => false,
+                }
+            }
+            EvidenceTab::Diff => {
+                let len = evidence
+                    .diff
+                    .as_ref()
+                    .map_or(0, |d| d.numeric_drifts.len() + d.category_drifts.len());
+                match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => true,
+                    KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                        let next = self.diff_list.selected().map_or(0, |i| (i + 1) % len);
+                        self.diff_list.select(Some(next));
+                        false
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                        let prev = self.diff_list.selected().map_or(0, |i| {
+                            if i == 0 {
+                                len - 1
+                            } else {
+                                i - 1
+                            }
+                        });
+                        self.diff_list.select(Some(prev));
+                        false
+                    }
+                    _ => false,
+                }
+            }
+            EvidenceTab::Corr => {
+                let len = evidence.corr.as_ref().map_or(0, |c| c.top_pairs.len());
+                match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => true,
+                    KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+                        let next = self.corr_list.selected().map_or(0, |i| (i + 1) % len);
+                        self.corr_list.select(Some(next));
+                        false
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                        let prev = self.corr_list.selected().map_or(0, |i| {
+                            if i == 0 {
+                                len - 1
+                            } else {
+                                i - 1
+                            }
+                        });
+                        self.corr_list.select(Some(prev));
+                        false
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn draw_evidence_view(
+    frame: &mut Frame,
+    area: Rect,
+    evidence: &EvidenceReport,
+    state: &mut EvidenceTuiState,
+) {
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(8),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    let mut header_spans = vec![Span::styled(
+        " dataslice evidence ",
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )];
+    for (i, tab) in state.tabs.iter().enumerate() {
+        let lbl = format!("{} {}", i + 1, tab.title());
+        if i == state.active_tab {
+            header_spans.push(Span::styled(
+                format!(" [{lbl}] "),
+                Style::default()
+                    .bg(Color::Blue)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            header_spans.push(Span::raw(format!("  {lbl}  ")));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(header_spans)).block(Block::default().borders(Borders::ALL)),
+        outer[0],
+    );
+
+    match state.current_tab() {
+        EvidenceTab::Check => {
+            draw_check_body(frame, outer[1], &evidence.check, &mut state.check);
+        }
+        EvidenceTab::Profile => {
+            let body = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+                .split(outer[1]);
+            let items: Vec<ListItem> = evidence
+                .profile
+                .column_profiles
+                .iter()
+                .map(|c| {
+                    ListItem::new(Line::from(format!(
+                        "{}  ({})  nulls: {:.1}%",
+                        sanitize_term(&c.name),
+                        sanitize_term(&c.dtype),
+                        c.null_pct
+                    )))
+                })
+                .collect();
+            let list = List::new(items)
+                .block(
+                    Block::default()
+                        .title(format!(
+                            " Profile Columns ({}) ",
+                            evidence.profile.column_profiles.len()
+                        ))
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Cyan)),
+                )
+                .highlight_style(
+                    Style::default()
+                        .bg(Color::Blue)
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .highlight_symbol("▸ ");
+            frame.render_stateful_widget(list, body[0], &mut state.profile_list);
+
+            let detail_lines = state
+                .profile_list
+                .selected()
+                .and_then(|i| evidence.profile.column_profiles.get(i))
+                .map_or_else(
+                    || vec![Line::from("No columns.")],
+                    |c| {
+                        let mut ls = vec![
+                            Line::from(format!("Column: {}", sanitize_term(&c.name))),
+                            Line::from(format!("Type:   {}", sanitize_term(&c.dtype))),
+                            Line::from(format!("Nulls:  {} ({:.2}%)", c.null_count, c.null_pct)),
+                        ];
+                        if let Some(n) = &c.numeric {
+                            ls.push(Line::from(format!(
+                                "Mean: {}  Std: {}",
+                                fmt_opt(n.mean),
+                                fmt_opt(n.std)
+                            )));
+                            ls.push(Line::from(format!(
+                                "Min: {}  p50: {}  p99: {}  Max: {}",
+                                fmt_opt(n.min),
+                                fmt_opt(n.p50),
+                                fmt_opt(n.p99),
+                                fmt_opt(n.max)
+                            )));
+                            ls.push(Line::from(format!(
+                                "ES95↓: {}  ES99↓: {}  Skew: {}",
+                                fmt_opt(n.es_95_low),
+                                fmt_opt(n.es_99_low),
+                                fmt_opt(n.skewness)
+                            )));
+                        }
+                        if let Some(cat) = &c.categorical {
+                            ls.push(Line::from(format!(
+                                "Distinct: {}{}  Whitespace: {}",
+                                cat.distinct_count,
+                                if cat.distinct_capped { "+" } else { "" },
+                                cat.whitespace_count
+                            )));
+                            for tv in cat.top_values.iter().take(5) {
+                                ls.push(Line::from(format!(
+                                    "  {} — {} ({:.1}%)",
+                                    sanitize_term(&tv.value),
+                                    tv.count,
+                                    tv.pct
+                                )));
+                            }
+                        }
+                        if let Some(t) = &c.temporal {
+                            ls.push(Line::from(format!(
+                                "Range: {} -> {}",
+                                sanitize_term(t.min_date.as_deref().unwrap_or("-")),
+                                sanitize_term(t.max_date.as_deref().unwrap_or("-"))
+                            )));
+                            ls.push(Line::from(format!(
+                                "Distinct days: {}  Span: {}  Missing: {} ({} wkdays)",
+                                t.distinct_days,
+                                t.span_days.unwrap_or(0),
+                                t.missing_days.unwrap_or(0),
+                                t.missing_weekdays.unwrap_or(0)
+                            )));
+                        }
+                        if !c.warnings.is_empty() {
+                            ls.push(Line::from(""));
+                            for w in &c.warnings {
+                                ls.push(Line::from(Span::styled(
+                                    format!("! {}", sanitize_term(w)),
+                                    Style::default().fg(Color::Yellow),
+                                )));
+                            }
+                        }
+                        ls
+                    },
+                );
+            frame.render_widget(
+                Paragraph::new(detail_lines)
+                    .block(
+                        Block::default()
+                            .title(" Column Details ")
+                            .borders(Borders::ALL),
+                    )
+                    .wrap(Wrap { trim: true }),
+                body[1],
+            );
+        }
+        EvidenceTab::Diff => {
+            if let Some(diff) = &evidence.diff {
+                let body = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+                    .split(outer[1]);
+                let mut items: Vec<ListItem> = Vec::new();
+                for d in &diff.numeric_drifts {
+                    items.push(ListItem::new(format!(
+                        "[num] {}  PSI {}  KS {}",
+                        sanitize_term(&d.column),
+                        fmt_opt(d.psi),
+                        fmt_opt(d.ks)
+                    )));
+                }
+                for c in &diff.category_drifts {
+                    items.push(ListItem::new(format!(
+                        "[cat] {}  max Δ {:.1}pp",
+                        sanitize_term(&c.column),
+                        c.max_share_delta_pct
+                    )));
+                }
+                let list = List::new(items)
+                    .block(
+                        Block::default()
+                            .title(format!(
+                                " Drift ({} → {} rows) ",
+                                diff.left_rows, diff.right_rows
+                            ))
+                            .borders(Borders::ALL)
+                            .border_style(Style::default().fg(Color::Cyan)),
+                    )
+                    .highlight_style(
+                        Style::default()
+                            .bg(Color::Blue)
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                    .highlight_symbol("▸ ");
+                frame.render_stateful_widget(list, body[0], &mut state.diff_list);
+
+                let detail_lines = state
+                    .diff_list
+                    .selected()
+                    .map(|idx| {
+                        let n_num = diff.numeric_drifts.len();
+                        if idx < n_num {
+                            let d = &diff.numeric_drifts[idx];
+                            let mut ls = vec![
+                                Line::from(format!("Numeric: {}", sanitize_term(&d.column))),
+                                Line::from(format!(
+                                    "p50: {} -> {}   p99: {} -> {}",
+                                    fmt_opt(d.left_p50),
+                                    fmt_opt(d.right_p50),
+                                    fmt_opt(d.left_p99),
+                                    fmt_opt(d.right_p99)
+                                )),
+                                Line::from(format!(
+                                    "PSI: {}   KS: {}   Null Δ: {:+.2}pp",
+                                    fmt_opt(d.psi),
+                                    fmt_opt(d.ks),
+                                    d.null_pct_delta
+                                )),
+                            ];
+                            for f in &d.flags {
+                                ls.push(Line::from(Span::styled(
+                                    format!("! {}", sanitize_term(f)),
+                                    Style::default().fg(Color::Yellow),
+                                )));
+                            }
+                            ls
+                        } else if let Some(c) = diff.category_drifts.get(idx - n_num) {
+                            vec![
+                                Line::from(format!("Category: {}", sanitize_term(&c.column))),
+                                Line::from(format!(
+                                    "Distinct: {} -> {}",
+                                    c.left_distinct, c.right_distinct
+                                )),
+                                Line::from(format!("Max share Δ: {:.2}pp", c.max_share_delta_pct)),
+                            ]
+                        } else {
+                            vec![Line::from("No drift items.")]
+                        }
+                    })
+                    .unwrap_or_else(|| vec![Line::from("No drift items.")]);
+                frame.render_widget(
+                    Paragraph::new(detail_lines)
+                        .block(
+                            Block::default()
+                                .title(" Drift Details ")
+                                .borders(Borders::ALL),
+                        )
+                        .wrap(Wrap { trim: true }),
+                    body[1],
+                );
+            }
+        }
+        EvidenceTab::Corr => {
+            if let Some(corr) = &evidence.corr {
+                let items: Vec<ListItem> = corr
+                    .top_pairs
+                    .iter()
+                    .map(|p| {
+                        ListItem::new(format!(
+                            "{}  ×  {}   {:+.4}  (n={})",
+                            sanitize_term(&p.col_a),
+                            sanitize_term(&p.col_b),
+                            p.r,
+                            p.n
+                        ))
+                    })
+                    .collect();
+                let list = List::new(items)
+                    .block(
+                        Block::default()
+                            .title(format!(
+                                " Top Correlated Pairs ({}, {} cols) ",
+                                corr.method.as_str(),
+                                corr.columns.len()
+                            ))
+                            .borders(Borders::ALL)
+                            .border_style(Style::default().fg(Color::Cyan)),
+                    )
+                    .highlight_style(
+                        Style::default()
+                            .bg(Color::Blue)
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                    .highlight_symbol("▸ ");
+                frame.render_stateful_widget(list, outer[1], &mut state.corr_list);
+            }
+        }
+    }
+
+    let footer = if state.current_tab() == EvidenceTab::Check && state.check.searching {
+        Line::from(vec![
+            Span::styled(" search: /", Style::default().fg(Color::Yellow)),
+            Span::raw(format!("{}▏", sanitize_term(&state.check.search))),
+            Span::styled(
+                "   (Enter keep, Esc clear)",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])
+    } else {
+        let tab_hint = format!(" 1-{}/[/] ", state.tabs.len());
+        Line::from(vec![
+            Span::styled(tab_hint, Style::default().fg(Color::Cyan)),
+            Span::raw("tab  "),
+            Span::styled(" ↑/↓ j/k ", Style::default().fg(Color::Cyan)),
+            Span::raw("move  "),
+            Span::styled(" Tab ", Style::default().fg(Color::Cyan)),
+            Span::raw("pane  "),
+            Span::styled(" / f s r ", Style::default().fg(Color::Cyan)),
+            Span::raw("check filters  "),
+            Span::styled(" q ", Style::default().fg(Color::Cyan)),
+            Span::raw("quit"),
+        ])
+    };
+    frame.render_widget(Paragraph::new(footer), outer[2]);
+}
+
+pub fn run_evidence_tui(evidence: &EvidenceReport) -> Result<()> {
+    ensure_tty()?;
+    let mut terminal =
+        ratatui::try_init().map_err(|e| anyhow::anyhow!("failed to initialize terminal: {e}"))?;
+    let mut state = EvidenceTuiState::new(evidence);
+    let res = (|| -> Result<()> {
+        loop {
+            terminal.draw(|frame| {
+                let area = frame.area();
+                draw_evidence_view(frame, area, evidence, &mut state);
+            })?;
+            if event::poll(Duration::from_millis(200))? {
+                if let Event::Key(key) = event::read()? {
+                    if state.handle_key(key, evidence) {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    ratatui::restore();
+    res
 }
 
 #[cfg(test)]
@@ -1674,6 +2231,7 @@ mod tests {
                     evaluated_rows: None,
                     passed: true,
                     detail: "all unique".to_string(),
+                    samples: vec![],
                 },
                 RuleResult {
                     column: "lgd".to_string(),
@@ -1684,6 +2242,7 @@ mod tests {
                     evaluated_rows: Some(40),
                     passed: false,
                     detail: "actual max 1.5".to_string(),
+                    samples: vec!["1.5".to_string()],
                 },
                 RuleResult {
                     column: "segment".to_string(),
@@ -1694,6 +2253,7 @@ mod tests {
                     evaluated_rows: None,
                     passed: false,
                     detail: "disallowed value".to_string(),
+                    samples: vec!["BAD".to_string()],
                 },
                 RuleResult {
                     column: "as_of_date".to_string(),
@@ -1704,6 +2264,7 @@ mod tests {
                     evaluated_rows: None,
                     passed: true,
                     detail: "0 days old".to_string(),
+                    samples: vec![],
                 },
             ],
         }
